@@ -45,7 +45,7 @@ function Navbar() {
 
             {user ? (
                 <>
-                    <button
+                    <button type="button"
                         className="navbar-toggle"
                         aria-label={open ? 'Close menu' : 'Open menu'}
                         aria-expanded={open}
@@ -71,7 +71,7 @@ function Navbar() {
                         </div>
 
                         {/* Logout */}
-                        <button className="navbar-logout" onClick={handleLogout}>
+                        <button type="button" className="navbar-logout" onClick={handleLogout}>
                             {user.is_guest ? 'Exit demo' : 'Logout'}
                         </button>
                     </div>

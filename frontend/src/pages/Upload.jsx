@@ -110,7 +110,7 @@ function Upload() {
                     </div>
                     <div className="sample-grid">
                         {samples.map((s) => (
-                            <button key={s.key} className="sample-card" onClick={() => handleSample(s.key)} disabled={!!loadingSample}>
+                            <button type="button" key={s.key} className="sample-card" onClick={() => handleSample(s.key)} disabled={!!loadingSample}>
                                 <span className="sample-card-title">
                                     {loadingSample === s.key ? 'Loading…' : s.title}
                                 </span>
@@ -137,8 +137,8 @@ function Upload() {
                                         {formatDate(ds.created_at)}
                                     </div>
                                 </div>
-                                <button className="btn btn-primary btn-sm" onClick={() => analyse(ds.dataset_id)}>Analyse</button>
-                                <button className="btn btn-secondary btn-sm" onClick={() => handleDelete(ds)} aria-label={`Delete ${ds.filename}`}>Delete</button>
+                                <button type="button" className="btn btn-primary btn-sm" onClick={() => analyse(ds.dataset_id)}>Analyse</button>
+                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleDelete(ds)} aria-label={`Delete ${ds.filename}`}>Delete</button>
                             </div>
                         ))}
                     </div>
@@ -184,7 +184,7 @@ function Upload() {
             {/* ── Upload Button ── */}
             {file && (
                 <div style={{ marginTop: 'var(--space-lg)', display: 'flex', justifyContent: 'center' }}>
-                    <button
+                    <button type="button"
                         className="btn btn-primary"
                         onClick={handleUpload}
                         disabled={uploading}

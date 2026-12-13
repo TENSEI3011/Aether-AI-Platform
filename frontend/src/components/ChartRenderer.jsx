@@ -21,6 +21,23 @@ const COLORS = ['#6c63ff', '#a855f7', '#3498db', '#2ecc71', '#f1c40f', '#e74c3c'
 
 const tooltipStyle = { background: '#1a1a2e', border: '1px solid #2a2a40', borderRadius: 8, color: '#e0e0e0' }
 
+// Readable numbers: axis ticks "280K", tooltips "692,950.5", table cells trimmed
+const compactNumber = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 })
+const fullNumber = new Intl.NumberFormat('en', { maximumFractionDigits: 2 })
+const fmtAxis = (v) => (typeof v === 'number' && Math.abs(v) >= 1000 ? compactNumber.format(v) : v)
+const fmtTooltip = (v) => (typeof v === 'number' ? fullNumber.format(v) : v)
+const MIDNIGHT_ISO = /^(\d{4}-\d{2}-\d{2})T00:00:00(?:\.0+)?Z?$/
+
+function fmtCell(v) {
+    if (v === null || v === undefined || v === '') return '—'
+    if (typeof v === 'number' && !Number.isInteger(v)) return String(Number(v.toFixed(4)))
+    if (typeof v === 'string') {
+        const m = MIDNIGHT_ISO.exec(v)
+        if (m) return m[1]
+    }
+    return String(v)
+}
+
 function ChartRenderer({ data, visualization }) {
     // Memoize data to avoid unnecessary re-renders from parent
     const chartData = useMemo(() => data, [data])
@@ -46,7 +63,7 @@ function ChartRenderer({ data, visualization }) {
                         <tbody>
                             {chartData.slice(0, 100).map((row, i) => (
                                 <tr key={i}>
-                                    {columns.map((col) => <td key={col}>{String(row[col] ?? '—')}</td>)}
+                                    {columns.map((col) => <td key={col}>{fmtCell(row[col])}</td>)}
                                 </tr>
                             ))}
                         </tbody>
@@ -66,8 +83,8 @@ function ChartRenderer({ data, visualization }) {
                     <BarChart data={chartData}>
                         <CartesianGrid strokeDasharray="3 3" stroke="#2a2a40" />
                         <XAxis dataKey={x_axis} tick={{ fill: '#a0a0b0', fontSize: 12 }} />
-                        <YAxis tick={{ fill: '#a0a0b0', fontSize: 12 }} />
-                        <Tooltip contentStyle={tooltipStyle} />
+                        <YAxis tick={{ fill: '#a0a0b0', fontSize: 12 }} tickFormatter={fmtAxis} />
+                        <Tooltip contentStyle={tooltipStyle} formatter={fmtTooltip} />
                         <Legend />
                         <Bar dataKey={y_axis} fill="#6c63ff" radius={[4, 4, 0, 0]} />
                     </BarChart>
@@ -86,8 +103,8 @@ function ChartRenderer({ data, visualization }) {
                     <LineChart data={chartData}>
                         <CartesianGrid strokeDasharray="3 3" stroke="#2a2a40" />
                         <XAxis dataKey={x_axis} tick={{ fill: '#a0a0b0', fontSize: 12 }} />
-                        <YAxis tick={{ fill: '#a0a0b0', fontSize: 12 }} />
-                        <Tooltip contentStyle={tooltipStyle} />
+                        <YAxis tick={{ fill: '#a0a0b0', fontSize: 12 }} tickFormatter={fmtAxis} />
+                        <Tooltip contentStyle={tooltipStyle} formatter={fmtTooltip} />
                         <Legend />
                         <Line type="monotone" dataKey={y_axis} stroke="#6c63ff" strokeWidth={2} dot={{ fill: '#6c63ff' }} />
                     </LineChart>
@@ -108,12 +125,13 @@ function ChartRenderer({ data, visualization }) {
                 <p style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', marginBottom: '0.5rem' }}>{reason}</p>
                 <ResponsiveContainer width="100%" height={400}>
                     <PieChart>
-                        <Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={150} label>
+                        <Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={150}
+                            label={({ value }) => compactNumber.format(value)}>
                             {pieData.map((_, i) => (
                                 <Cell key={i} fill={COLORS[i % COLORS.length]} />
                             ))}
                         </Pie>
-                        <Tooltip contentStyle={tooltipStyle} />
+                        <Tooltip contentStyle={tooltipStyle} formatter={fmtTooltip} />
                         <Legend />
                     </PieChart>
                 </ResponsiveContainer>

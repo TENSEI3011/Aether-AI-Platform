@@ -19,6 +19,7 @@ import axiosClient, { getErrorMessage } from '../api/axiosClient'
 import { getSchema } from '../api/datasets'
 import DatasetPicker from '../components/DatasetPicker'
 import { useDatasets } from '../hooks/useDatasets'
+import { formatNumber } from '../utils/helpers'
 
 const tooltipStyle = {
     background: '#1a1a2e',
@@ -53,8 +54,8 @@ function Forecast() {
     const [columns, setColumns]     = useState([])
     const [dateCol, setDateCol]     = useState('')
     const [valueCol, setValueCol]   = useState('')
-    const [periods, setPeriods]     = useState(30)
-    const [freq, setFreq]           = useState('D')
+    const [periods, setPeriods]     = useState(12)
+    const [freq, setFreq]           = useState('W')
     const [agg, setAgg]             = useState('auto')
     const [loading, setLoading]     = useState(false)
     const [result, setResult]       = useState(null)
@@ -285,7 +286,7 @@ function Forecast() {
                                         tickFormatter={(v) => v?.slice(0, 10)}
                                         interval="preserveStartEnd"
                                     />
-                                    <YAxis tick={{ fill: '#a0a0b0', fontSize: 11 }} />
+                                    <YAxis tick={{ fill: '#a0a0b0', fontSize: 11 }} tickFormatter={(v) => (Math.abs(v) >= 1000 ? new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(v) : v)} />
                                     <Tooltip
                                         contentStyle={tooltipStyle}
                                         formatter={(val, name) => [val?.toFixed ? val.toFixed(2) : val, name]}
@@ -349,9 +350,9 @@ function Forecast() {
                                         {fr.forecast.slice(0, 20).map((row, i) => (
                                             <tr key={i}>
                                                 <td>{row.ds}</td>
-                                                <td style={{ color: '#00d1ff', fontWeight: 600 }}>{row.yhat}</td>
-                                                <td style={{ color: 'var(--color-text-muted)' }}>{row.yhat_lower}</td>
-                                                <td style={{ color: 'var(--color-text-muted)' }}>{row.yhat_upper}</td>
+                                                <td style={{ color: '#00d1ff', fontWeight: 600 }}>{formatNumber(row.yhat)}</td>
+                                                <td style={{ color: 'var(--color-text-muted)' }}>{formatNumber(row.yhat_lower)}</td>
+                                                <td style={{ color: 'var(--color-text-muted)' }}>{formatNumber(row.yhat_upper)}</td>
                                             </tr>
                                         ))}
                                     </tbody>

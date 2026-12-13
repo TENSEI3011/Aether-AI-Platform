@@ -57,7 +57,7 @@ function Dashboard() {
 
             {/* Header */}
             <div style={{ marginBottom: 'var(--space-xl)' }}>
-                <h1 className="page-title">{greeting}, {user?.username} 👋</h1>
+                <h1 className="page-title">{greeting}{user && !user.is_guest ? `, ${user.username}` : ''} 👋</h1>
                 <p className="page-subtitle">Your AI analytics workspace — pin charts, track queries, explore your data.</p>
             </div>
 
@@ -130,7 +130,7 @@ function Dashboard() {
                     <div className="action-icon" style={{ background: 'rgba(46,204,113,0.1)', border: '1px solid rgba(46,204,113,0.25)' }}>📈</div>
                     <div className="action-label">Time-Series Forecast</div>
                     <span style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
-                        Prophet AI model
+                        Trend + confidence bands
                     </span>
                 </Link>
             </div>
@@ -143,7 +143,7 @@ function Dashboard() {
                     </span>
                     <div className="filter-pills">
                         {FILTER_OPTIONS.map((f) => (
-                            <button
+                            <button type="button"
                                 key={f.value}
                                 className={`filter-pill ${filterType === f.value ? 'active' : ''}`}
                                 onClick={() => setFilterType(f.value)}
@@ -152,7 +152,7 @@ function Dashboard() {
                             </button>
                         ))}
                     </div>
-                    <button
+                    <button type="button"
                         className="btn btn-danger"
                         onClick={clearPanels}
                         style={{ marginLeft: 'auto', padding: '0.3rem 0.9rem', fontSize: '0.8rem' }}
@@ -174,7 +174,7 @@ function Dashboard() {
                                         {panel.visualization?.chart_type} • {panel.data?.length || 0} rows
                                     </div>
                                 </div>
-                                <button
+                                <button type="button"
                                     className="btn-icon"
                                     onClick={() => removePanel(panel.id)}
                                     title="Remove from dashboard"

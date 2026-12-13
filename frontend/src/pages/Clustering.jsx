@@ -12,6 +12,7 @@ import React, { useState, useCallback } from 'react'
 import axiosClient, { getErrorMessage } from '../api/axiosClient'
 import DatasetPicker from '../components/DatasetPicker'
 import { useDatasets } from '../hooks/useDatasets'
+import { formatCell, formatMethod } from '../utils/helpers'
 
 // Simple bar-chart bar component for cluster sizes
 function ClusterBar({ label, count, max, color }) {
@@ -161,7 +162,7 @@ function Clustering() {
                         </div>
                         <div className="card kpi-card">
                             <div className="kpi-icon">⚙️</div>
-                            <div className="kpi-value" style={{ fontSize: '0.85rem' }}>{clusterData.method}</div>
+                            <div className="kpi-value" style={{ fontSize: '0.85rem' }}>{formatMethod(clusterData.method)}</div>
                             <div className="kpi-label">Method</div>
                         </div>
                     </div>
@@ -267,7 +268,7 @@ function Clustering() {
                                                     }}>{i}</span>
                                                 </td>
                                                 {Object.values(center).map((val, j) => (
-                                                    <td key={j}>{val}</td>
+                                                    <td key={j}>{formatCell(val)}</td>
                                                 ))}
                                             </tr>
                                         ))}

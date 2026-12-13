@@ -176,7 +176,7 @@ function VoiceRecorder({ onTranscript }) {
 
     return (
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <button
+            <button type="button"
                 className={`voice-btn ${recording ? 'recording' : ''}`}
                 onClick={recording ? stopRecording : startRecording}
                 disabled={processing}

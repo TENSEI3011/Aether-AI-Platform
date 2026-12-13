@@ -162,7 +162,7 @@ function Query() {
                         Click a suggested question below, or explore <Link to="/forecast">Forecast</Link>,{' '}
                         <Link to="/anomalies">Anomalies</Link> and <Link to="/cluster">Clustering</Link>.
                     </span>
-                    <button className="btn-icon" onClick={dismissWelcome} aria-label="Dismiss">✕</button>
+                    <button type="button" className="btn-icon" onClick={dismissWelcome} aria-label="Dismiss">✕</button>
                 </div>
             )}
 
@@ -270,10 +270,10 @@ function Query() {
                             </span>
                         </div>
                         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                            <button className="btn btn-secondary btn-sm" onClick={handleNewConversation} title="Forget previous questions (follow-up context)">
+                            <button type="button" className="btn btn-secondary btn-sm" onClick={handleNewConversation} title="Forget previous questions (follow-up context)">
                                 ↺ New conversation
                             </button>
-                            <button
+                            <button type="button"
                                 className={`btn btn-sm ${addedToDashboard ? 'btn-secondary' : 'btn-primary'}`}
                                 onClick={handleAddToDashboard}
                                 disabled={addedToDashboard}

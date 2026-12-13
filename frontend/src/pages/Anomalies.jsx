@@ -11,6 +11,7 @@ import React, { useState, useCallback } from 'react'
 import axiosClient, { getErrorMessage } from '../api/axiosClient'
 import DatasetPicker from '../components/DatasetPicker'
 import { useDatasets } from '../hooks/useDatasets'
+import { formatCell, formatMethod } from '../utils/helpers'
 
 function Anomalies() {
     const { selectedId: datasetId } = useDatasets()
@@ -132,7 +133,7 @@ function Anomalies() {
                         </div>
                         <div className="card kpi-card">
                             <div className="kpi-icon">⚙️</div>
-                            <div className="kpi-value" style={{ fontSize: '0.85rem' }}>{anomalyData.method}</div>
+                            <div className="kpi-value" style={{ fontSize: '0.85rem' }}>{formatMethod(anomalyData.method)}</div>
                             <div className="kpi-label">Method Used</div>
                         </div>
                     </div>
@@ -177,7 +178,7 @@ function Anomalies() {
                                             {anomalyData.anomaly_rows.slice(0, 20).map((row, i) => (
                                                 <tr key={i} style={{ background: 'rgba(231, 76, 60, 0.05)' }}>
                                                     {Object.values(row).slice(0, 5).map((val, j) => (
-                                                        <td key={j}>{String(val ?? '—')}</td>
+                                                        <td key={j}>{formatCell(val)}</td>
                                                     ))}
                                                 </tr>
                                             ))}

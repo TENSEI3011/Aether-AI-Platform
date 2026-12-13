@@ -650,6 +650,9 @@ select.input-field option {
 }
 
 .code-block {
+    display: block;            /* rendered with <code>: inline boxes break apart when wrapped */
+    max-width: 100%;
+    overflow-wrap: anywhere;
     background: #010f1f;
     border: 1px solid rgba(108, 99, 255, 0.2);
     border-radius: var(--border-radius-md);
@@ -658,7 +661,7 @@ select.input-field option {
     font-size: 0.8rem;
     color: #c4c0ff;
     white-space: pre-wrap;
-    word-break: break-all;
+    word-break: normal;
     line-height: 1.6;
     overflow-x: auto;
 }

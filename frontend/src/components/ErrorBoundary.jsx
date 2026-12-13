@@ -36,7 +36,7 @@ class ErrorBoundary extends React.Component {
                         The rest of the app still works. Try reloading, or go back to the dashboard.
                     </p>
                     <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center' }}>
-                        <button className="btn btn-primary" onClick={() => window.location.reload()}>Reload</button>
+                        <button type="button" className="btn btn-primary" onClick={() => window.location.reload()}>Reload</button>
                         <a className="btn btn-secondary" href="/dashboard">Dashboard</a>
                     </div>
                 </div>

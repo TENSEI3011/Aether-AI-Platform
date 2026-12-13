@@ -13,15 +13,20 @@
  * ============================================================
  */
 
-import React, { createContext, useState, useEffect } from 'react'
+import React, { createContext, useState, useEffect, useRef } from 'react'
 import { useAuth } from '../hooks/useAuth'
 
 export const DashboardContext = createContext(null)
 
 const STORAGE_KEY = 'dashboard_panels'
+const OWNER_KEY = 'dashboard_owner'
+
+function readOwner() {
+    try { return sessionStorage.getItem(OWNER_KEY) } catch { return null }
+}
 
 export function DashboardProvider({ children }) {
-    const { user } = useAuth()
+    const { user, loading } = useAuth()
     const [panels, setPanels] = useState(() => {
         // Load from sessionStorage on mount
         try {
@@ -32,10 +37,22 @@ export function DashboardProvider({ children }) {
         }
     })
 
-    // A different user (or sign-out) must never see the previous user's charts
+    // A different user (or sign-out) must never see the previous user's charts.
+    // While the session is being restored after a page load `user` is briefly
+    // null, so wait for auth to finish before deciding anything.
+    const owner = user?.username || null
+    const ownerRef = useRef(readOwner())
     useEffect(() => {
-        if (!user) setPanels([])
-    }, [user])
+        if (loading) return
+        if (ownerRef.current !== owner) {
+            if (ownerRef.current !== null || !owner) setPanels([])
+            ownerRef.current = owner
+            try {
+                if (owner) sessionStorage.setItem(OWNER_KEY, owner)
+                else sessionStorage.removeItem(OWNER_KEY)
+            } catch { /* storage unavailable */ }
+        }
+    }, [owner, loading])
 
     // Persist to sessionStorage on every change
     useEffect(() => {
