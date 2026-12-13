@@ -4,8 +4,10 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../hooks/useAuth'
+import { getErrorMessage } from '../api/axiosClient'
+import DemoButton from '../components/DemoButton'
 
 // WebGL shader: pulsing purple orbs reactive to mouse
 function ShaderCanvas() {
@@ -109,6 +111,8 @@ function Login() {
     const [loading, setLoading]   = useState(false)
     const { login } = useAuth()
     const navigate  = useNavigate()
+    const [params]  = useSearchParams()
+    const expired   = params.get('expired') === '1'
 
     const handleSubmit = async (e) => {
         e.preventDefault()
@@ -117,7 +121,7 @@ function Login() {
             await login(username, password)
             navigate('/dashboard')
         } catch (err) {
-            setError(err.response?.data?.detail || 'Login failed. Check your credentials.')
+            setError(getErrorMessage(err, 'Login failed. Check your credentials.'))
         } finally {
             setLoading(false)
         }
@@ -137,6 +141,14 @@ function Login() {
                     <p className="auth-hero-subtitle">
                         Ask questions in plain English. Get instant AI-powered charts and insights — no SQL required.
                     </p>
+                    <div className="auth-hero-features">
+                        <span>💬 Natural-language → Pandas</span>
+                        <span>📊 Auto charts &amp; insights</span>
+                        <span>🔍 Anomaly detection</span>
+                        <span>🎯 K-Means clustering</span>
+                        <span>📈 Forecasting</span>
+                        <span>🎤 Voice queries</span>
+                    </div>
                 </div>
             </div>
 
@@ -148,6 +160,16 @@ function Login() {
                         <div className="auth-logo-icon">✦</div>
                         <div className="auth-logo-name">Aether AI</div>
                     </div>
+
+                    {/* One-click demo — no sign-up needed */}
+                    <DemoButton onError={setError} />
+                    <div className="auth-divider">or sign in</div>
+
+                    {expired && !error && (
+                        <div className="alert alert-info" style={{ marginBottom: '1.25rem' }}>
+                            Your session expired — please sign in again.
+                        </div>
+                    )}
 
                     {/* Error */}
                     {error && (

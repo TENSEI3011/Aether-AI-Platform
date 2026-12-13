@@ -6,6 +6,8 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useAuth } from '../hooks/useAuth'
+import { getErrorMessage } from '../api/axiosClient'
+import DemoButton from '../components/DemoButton'
 
 // Reuse the same WebGL shader from Login
 function ShaderCanvas() {
@@ -120,7 +122,7 @@ function Register() {
             await register(username, email, password)
             navigate('/dashboard')
         } catch (err) {
-            setError(err.response?.data?.detail || 'Registration failed. Try a different username.')
+            setError(getErrorMessage(err, 'Registration failed. Try a different username.'))
         } finally {
             setLoading(false)
         }
@@ -158,6 +160,10 @@ function Register() {
                         <div className="auth-logo-name">Aether AI</div>
                     </div>
 
+                    {/* One-click demo — no sign-up needed */}
+                    <DemoButton onError={setError} />
+                    <div className="auth-divider">or create an account</div>
+
                     {error && (
                         <div className="alert alert-error" style={{ marginBottom: '1.25rem' }}>
                             ⚠ {error}
@@ -173,7 +179,7 @@ function Register() {
                                 type="text"
                                 value={username}
                                 onChange={(e) => setUsername(e.target.value)}
-                                placeholder="Choose a username"
+                                placeholder="Choose a username (3–50 chars)"
                                 required
                                 autoComplete="username"
                             />

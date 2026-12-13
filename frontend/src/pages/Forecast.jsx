@@ -1,19 +1,24 @@
 /**
  * ============================================================
- * Forecast Page — Time-Series Forecasting with Prophet
+ * Forecast Page — Time-Series Forecasting
  * ============================================================
- * Calls POST /api/queries/forecast with dataset_id.
+ * Calls POST /api/queries/forecast for the selected dataset.
+ * The backend resamples the series to the chosen frequency,
+ * then fits Prophet (when installed) or a linear trend model.
  * Renders a combined historical + forecast line chart,
- * trend badge, and confidence interval info.
+ * trend badge, and confidence interval table.
  * ============================================================
  */
 
-import React, { useState, useCallback, useMemo } from 'react'
+import React, { useState, useCallback, useMemo, useEffect } from 'react'
 import {
     LineChart, Line, XAxis, YAxis, CartesianGrid,
     Tooltip, Legend, ResponsiveContainer, ReferenceLine,
 } from 'recharts'
-import axiosClient from '../api/axiosClient'
+import axiosClient, { getErrorMessage } from '../api/axiosClient'
+import { getSchema } from '../api/datasets'
+import DatasetPicker from '../components/DatasetPicker'
+import { useDatasets } from '../hooks/useDatasets'
 
 const tooltipStyle = {
     background: '#1a1a2e',
@@ -35,35 +40,60 @@ const FREQ_OPTIONS = [
     { value: 'M', label: 'Monthly' },
 ]
 
+const AGG_OPTIONS = [
+    { value: 'auto', label: 'Auto (sum for totals, mean for rates)' },
+    { value: 'sum',  label: 'Sum per period' },
+    { value: 'mean', label: 'Average per period' },
+]
+
+const METHOD_LABEL = { prophet: 'Prophet', linear_trend: 'Linear trend', none: '—' }
+
 function Forecast() {
-    const [datasetId, setDatasetId] = useState('')
+    const { selectedId: datasetId } = useDatasets()
+    const [columns, setColumns]     = useState([])
     const [dateCol, setDateCol]     = useState('')
     const [valueCol, setValueCol]   = useState('')
     const [periods, setPeriods]     = useState(30)
     const [freq, setFreq]           = useState('D')
+    const [agg, setAgg]             = useState('auto')
     const [loading, setLoading]     = useState(false)
     const [result, setResult]       = useState(null)
     const [error, setError]         = useState('')
 
+    // Offer the dataset's own columns instead of free-text inputs
+    useEffect(() => {
+        setColumns([]); setDateCol(''); setValueCol(''); setResult(null); setError('')
+        if (!datasetId) return undefined
+        let cancelled = false
+        getSchema(datasetId)
+            .then((schema) => { if (!cancelled) setColumns(schema.columns || []) })
+            .catch(() => {})
+        return () => { cancelled = true }
+    }, [datasetId])
+
+    const dateColumns  = columns.filter((c) => c.semantic_type === 'datetime')
+    const valueColumns = columns.filter((c) => c.semantic_type === 'numeric')
+
     const handleRun = useCallback(async (e) => {
         e?.preventDefault()
-        if (!datasetId.trim()) return
+        if (!datasetId) return
         setLoading(true); setError(''); setResult(null)
         try {
             const res = await axiosClient.post('/queries/forecast', {
-                dataset_id:  datasetId.trim(),
-                date_col:    dateCol.trim()  || undefined,
-                value_col:   valueCol.trim() || undefined,
+                dataset_id:  datasetId,
+                date_col:    dateCol  || undefined,
+                value_col:   valueCol || undefined,
                 periods:     parseInt(periods),
                 freq,
+                agg,
             })
             setResult(res.data)
         } catch (err) {
-            setError(err.response?.data?.detail || 'Forecasting failed. Please check the dataset ID and column names.')
+            setError(getErrorMessage(err, 'Forecasting failed.'))
         } finally {
             setLoading(false)
         }
-    }, [datasetId, dateCol, valueCol, periods, freq])
+    }, [datasetId, dateCol, valueCol, periods, freq, agg])
 
     // Merge historical + forecast for combined chart
     const chartData = useMemo(() => {
@@ -94,7 +124,7 @@ function Forecast() {
 
             <h1 className="page-title">Time-Series Forecast</h1>
             <p className="page-subtitle">
-                Predict future values using Facebook Prophet — AI-powered trend, seasonality, and holiday decomposition
+                Aggregate any date column into daily, weekly or monthly totals and project the trend forward with confidence bands
             </p>
 
             {/* ── Config Card ── */}
@@ -104,17 +134,7 @@ function Forecast() {
                 </div>
                 <form onSubmit={handleRun}>
                     <div className="grid-2" style={{ marginBottom: 'var(--space-md)' }}>
-                        <div className="input-group" style={{ marginBottom: 0 }}>
-                            <label>Dataset ID *</label>
-                            <input
-                                className="input-field"
-                                type="text"
-                                value={datasetId}
-                                onChange={(e) => setDatasetId(e.target.value)}
-                                placeholder="e.g. 1 (from Upload page)"
-                                required
-                            />
-                        </div>
+                        <DatasetPicker />
                         <div className="input-group" style={{ marginBottom: 0 }}>
                             <label>Frequency</label>
                             <select className="input-field" value={freq} onChange={(e) => setFreq(e.target.value)}>
@@ -126,27 +146,27 @@ function Forecast() {
                     </div>
                     <div className="grid-2" style={{ marginBottom: 'var(--space-md)' }}>
                         <div className="input-group" style={{ marginBottom: 0 }}>
-                            <label>Date Column (optional — auto-detect)</label>
-                            <input
-                                className="input-field"
-                                type="text"
-                                value={dateCol}
-                                onChange={(e) => setDateCol(e.target.value)}
-                                placeholder="e.g. date, order_date"
-                            />
+                            <label htmlFor="date-col">Date Column</label>
+                            <select id="date-col" className="input-field" value={dateCol} onChange={(e) => setDateCol(e.target.value)}>
+                                <option value="">Auto-detect{dateColumns[0] ? ` (${dateColumns[0].name})` : ''}</option>
+                                {dateColumns.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+                            </select>
                         </div>
                         <div className="input-group" style={{ marginBottom: 0 }}>
-                            <label>Value Column (optional — auto-detect)</label>
-                            <input
-                                className="input-field"
-                                type="text"
-                                value={valueCol}
-                                onChange={(e) => setValueCol(e.target.value)}
-                                placeholder="e.g. sales, revenue"
-                            />
+                            <label htmlFor="value-col">Value to Forecast</label>
+                            <select id="value-col" className="input-field" value={valueCol} onChange={(e) => setValueCol(e.target.value)}>
+                                <option value="">Auto-detect</option>
+                                {valueColumns.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+                            </select>
                         </div>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'flex-end', gap: 'var(--space-lg)', flexWrap: 'wrap' }}>
+                        <div className="input-group" style={{ flex: '1 1 220px', marginBottom: 0 }}>
+                            <label htmlFor="agg">Aggregation</label>
+                            <select id="agg" className="input-field" value={agg} onChange={(e) => setAgg(e.target.value)}>
+                                {AGG_OPTIONS.map(a => <option key={a.value} value={a.value}>{a.label}</option>)}
+                            </select>
+                        </div>
                         <div className="input-group" style={{ flex: '1 1 200px', marginBottom: 0 }}>
                             <label>Forecast Periods ({periods})</label>
                             <input
@@ -161,7 +181,7 @@ function Forecast() {
                         <button
                             className="btn btn-primary"
                             type="submit"
-                            disabled={loading || !datasetId.trim()}
+                            disabled={loading || !datasetId}
                             style={{ flexShrink: 0, padding: '0.8rem 2rem', marginBottom: 0 }}
                         >
                             {loading ? (
@@ -186,21 +206,23 @@ function Forecast() {
                 <span style={{ fontSize: '1.1rem', flexShrink: 0 }}>🧠</span>
                 <div>
                     <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#2ecc71', marginBottom: '0.3rem' }}>
-                        ML Concept: Facebook Prophet (Additive Regression)
+                        How it works: resample → fit → project
                     </div>
                     <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', lineHeight: 1.6 }}>
-                        Prophet decomposes a time series into <strong>trend + seasonality + holidays + error</strong>.
-                        It uses curve fitting (Stan MCMC) to model non-linear growth and handles missing data and outliers robustly.
-                        Falls back to linear trend regression if Prophet is unavailable.
+                        Raw rows are first <strong>resampled</strong> into one value per period (summed for additive
+                        measures like revenue, averaged for rates like temperature). The series is then fitted with
+                        <strong> Prophet</strong> (trend + seasonality decomposition) when it is installed on the server,
+                        otherwise with a <strong>least-squares linear trend</strong> whose confidence band widens with the residual error.
                     </div>
                 </div>
             </div>
 
             {/* ── Error ── */}
             {error && <div className="alert alert-error">{error}</div>}
+            {fr?.error && <div className="alert alert-error">{fr.error}</div>}
 
             {/* ── Results ── */}
-            {fr && (
+            {fr && !fr.error && (
                 <div>
                     {/* KPIs */}
                     <div className="grid-4" style={{ marginBottom: 'var(--space-xl)' }}>
@@ -216,12 +238,14 @@ function Forecast() {
                         </div>
                         <div className="card kpi-card">
                             <div className="kpi-icon">📅</div>
-                            <div className="kpi-value" style={{ fontSize: '0.9rem' }}>{fr.frequency}</div>
-                            <div className="kpi-label">Frequency</div>
+                            <div className="kpi-value" style={{ fontSize: '0.9rem' }}>
+                                {FREQ_OPTIONS.find(f => f.value === fr.frequency)?.label || fr.frequency}
+                            </div>
+                            <div className="kpi-label">Frequency{fr.aggregation ? ` · ${fr.aggregation}` : ''}</div>
                         </div>
                         <div className="card kpi-card">
                             <div className="kpi-icon">⚙️</div>
-                            <div className="kpi-value" style={{ fontSize: '0.8rem' }}>{fr.method}</div>
+                            <div className="kpi-value" style={{ fontSize: '0.9rem' }}>{METHOD_LABEL[fr.method] || fr.method}</div>
                             <div className="kpi-label">Method</div>
                         </div>
                     </div>

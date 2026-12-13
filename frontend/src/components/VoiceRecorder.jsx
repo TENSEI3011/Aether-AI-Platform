@@ -117,7 +117,8 @@ function VoiceRecorder({ onTranscript }) {
             }
 
             recorder.onstop = async () => {
-                const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' })
+                const mimeType = recorder.mimeType || audioChunksRef.current[0]?.type || 'audio/webm'
+                const audioBlob = new Blob(audioChunksRef.current, { type: mimeType })
                 if (streamRef.current) {
                     streamRef.current.getTracks().forEach((t) => t.stop())
                     streamRef.current = null
@@ -126,7 +127,7 @@ function VoiceRecorder({ onTranscript }) {
 
                 setProcessing(true)
                 try {
-                    const result = await transcribeAudio(audioBlob)
+                    const result = await transcribeAudio(audioBlob, mimeType)
                     if (result.error) {
                         setError(result.error)
                     } else if (result.transcript && onTranscript) {

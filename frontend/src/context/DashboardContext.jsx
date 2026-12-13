@@ -14,12 +14,14 @@
  */
 
 import React, { createContext, useState, useEffect } from 'react'
+import { useAuth } from '../hooks/useAuth'
 
 export const DashboardContext = createContext(null)
 
 const STORAGE_KEY = 'dashboard_panels'
 
 export function DashboardProvider({ children }) {
+    const { user } = useAuth()
     const [panels, setPanels] = useState(() => {
         // Load from sessionStorage on mount
         try {
@@ -30,9 +32,18 @@ export function DashboardProvider({ children }) {
         }
     })
 
+    // A different user (or sign-out) must never see the previous user's charts
+    useEffect(() => {
+        if (!user) setPanels([])
+    }, [user])
+
     // Persist to sessionStorage on every change
     useEffect(() => {
-        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(panels))
+        try {
+            sessionStorage.setItem(STORAGE_KEY, JSON.stringify(panels))
+        } catch {
+            // Quota exceeded (very large pinned tables) — keep in memory only
+        }
     }, [panels])
 
     /**

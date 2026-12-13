@@ -1,6 +1,5 @@
 /**
- * Queries API — Submit natural language queries
- * Updated: supports graph_type override parameter
+ * Queries API — Natural language queries and ML analyses
  */
 
 import axiosClient from './axiosClient'
@@ -20,7 +19,17 @@ export async function askQuery(datasetId, query, graphType = 'auto') {
     return res.data
 }
 
+export async function clearConversation(datasetId) {
+    const res = await axiosClient.delete('/queries/memory', { params: { dataset_id: datasetId } })
+    return res.data
+}
+
 export async function getQueryHistory() {
     const res = await axiosClient.get('/queries/history')
+    return res.data
+}
+
+export async function clearQueryHistory() {
+    const res = await axiosClient.delete('/queries/history')
     return res.data
 }

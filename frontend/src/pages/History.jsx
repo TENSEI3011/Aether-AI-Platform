@@ -2,32 +2,47 @@
  * ============================================================
  * History Page — Aether AI scrollable query log with badges
  * ============================================================
- * All logic preserved: getQueryHistory() API, formatDate()
+ * Lists the user's recent questions; each can be re-asked on the
+ * Query page, and the whole log can be cleared.
  * ============================================================
  */
 
 import React, { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
-import { getQueryHistory } from '../api/queries'
+import { Link, useNavigate } from 'react-router-dom'
+import { getQueryHistory, clearQueryHistory } from '../api/queries'
+import { getErrorMessage } from '../api/axiosClient'
 import { formatDate } from '../utils/helpers'
 
 function History() {
-    const [history, setHistory] = useState([])
-    const [loading, setLoading] = useState(true)
-    const [error, setError]     = useState('')
+    const navigate = useNavigate()
+    const [history, setHistory]   = useState([])
+    const [loading, setLoading]   = useState(true)
+    const [clearing, setClearing] = useState(false)
+    const [error, setError]       = useState('')
 
-    useEffect(() => { loadHistory() }, [])
+    useEffect(() => {
+        let cancelled = false
+        getQueryHistory()
+            .then((data) => { if (!cancelled) setHistory(Array.isArray(data) ? data : []) })
+            .catch((err) => { if (!cancelled) setError(getErrorMessage(err, 'Failed to load query history')) })
+            .finally(() => { if (!cancelled) setLoading(false) })
+        return () => { cancelled = true }
+    }, [])
 
-    const loadHistory = async () => {
+    const handleClear = async () => {
+        if (!window.confirm('Delete your entire query history? This cannot be undone.')) return
+        setClearing(true); setError('')
         try {
-            const data = await getQueryHistory()
-            setHistory(data)
+            await clearQueryHistory()
+            setHistory([])
         } catch (err) {
-            setError('Failed to load query history')
+            setError(getErrorMessage(err, 'Could not clear history'))
         } finally {
-            setLoading(false)
+            setClearing(false)
         }
     }
+
+    const rerun = (text) => navigate(`/query?q=${encodeURIComponent(text)}`)
 
     return (
         <div style={{ position: 'relative' }}>
@@ -36,9 +51,14 @@ function History() {
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 'var(--space-sm)', flexWrap: 'wrap', gap: '1rem' }}>
                 <h1 className="page-title" style={{ margin: 0 }}>Query History</h1>
                 {history.length > 0 && (
-                    <span style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', background: 'rgba(255,255,255,0.05)', border: '1px solid var(--color-border)', padding: '0.25rem 0.75rem', borderRadius: '999px' }}>
-                        {history.length} queries
-                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                        <span style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', background: 'rgba(255,255,255,0.05)', border: '1px solid var(--color-border)', padding: '0.25rem 0.75rem', borderRadius: '999px' }}>
+                            {history.length} queries
+                        </span>
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={handleClear} disabled={clearing}>
+                            {clearing ? 'Clearing…' : 'Clear history'}
+                        </button>
+                    </div>
                 )}
             </div>
             <p className="page-subtitle">Your last 50 AI analysis queries</p>
@@ -54,7 +74,7 @@ function History() {
             {error && <div className="alert alert-error">{error}</div>}
 
             {/* Empty state */}
-            {!loading && history.length === 0 && (
+            {!loading && !error && history.length === 0 && (
                 <div className="card" style={{ textAlign: 'center', padding: '4rem 2rem' }}>
                     <div style={{ fontSize: '3rem', marginBottom: '1rem' }}>📜</div>
                     <h3 style={{ color: 'var(--color-text-secondary)', fontWeight: 600, marginBottom: '0.5rem' }}>
@@ -95,10 +115,13 @@ function History() {
                                     {item.generated_code && (
                                         <code className="history-code">{item.generated_code}</code>
                                     )}
-                                    <div style={{ marginTop: '0.5rem' }}>
+                                    <div style={{ marginTop: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
                                         <span className={`badge ${item.is_valid ? 'badge-success' : 'badge-error'}`}>
                                             {item.is_valid ? '✓ Valid' : '✗ Invalid'}
                                         </span>
+                                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => rerun(item.natural_query)}>
+                                            ↻ Ask again
+                                        </button>
                                     </div>
                                 </div>
                             </div>

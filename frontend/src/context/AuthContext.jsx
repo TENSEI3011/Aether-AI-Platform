@@ -2,15 +2,24 @@
  * ============================================================
  * AuthContext — JWT authentication state management
  * ============================================================
- * Provides login, register, logout functions and token state
- * to all components via React Context.
+ * Provides login, register, demo, logout functions and token
+ * state to all components via React Context.
  * ============================================================
  */
 
-import React, { createContext, useState, useEffect } from 'react'
-import { loginUser, registerUser, getMe } from '../api/auth'
+import React, { createContext, useState, useEffect, useCallback } from 'react'
+import { loginUser, registerUser, startDemo, getMe } from '../api/auth'
 
 export const AuthContext = createContext(null)
+
+// Per-user client state that must not leak to the next person on this browser
+const USER_SCOPED_KEYS = ['selected_dataset_id']
+const USER_SCOPED_SESSION_KEYS = ['dashboard_panels']
+
+function clearUserState() {
+    USER_SCOPED_KEYS.forEach((k) => localStorage.removeItem(k))
+    USER_SCOPED_SESSION_KEYS.forEach((k) => sessionStorage.removeItem(k))
+}
 
 export function AuthProvider({ children }) {
     const [user, setUser] = useState(null)
@@ -31,34 +40,47 @@ export function AuthProvider({ children }) {
         } else {
             setLoading(false)
         }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [])
 
-    const login = async (username, password) => {
+    const startSession = useCallback(async (accessToken) => {
+        clearUserState()
+        localStorage.setItem('token', accessToken)
+        setToken(accessToken)
+        const userData = await getMe(accessToken)
+        setUser(userData)
+        return userData
+    }, [])
+
+    const login = useCallback(async (username, password) => {
         const data = await loginUser(username, password)
-        localStorage.setItem('token', data.access_token)
-        setToken(data.access_token)
-        const userData = await getMe(data.access_token)
-        setUser(userData)
+        await startSession(data.access_token)
         return data
-    }
+    }, [startSession])
 
-    const register = async (username, email, password) => {
+    const register = useCallback(async (username, email, password) => {
         const data = await registerUser(username, email, password)
-        localStorage.setItem('token', data.access_token)
-        setToken(data.access_token)
-        const userData = await getMe(data.access_token)
-        setUser(userData)
+        await startSession(data.access_token)
         return data
-    }
+    }, [startSession])
 
-    const logout = () => {
+    /** One-click demo: temporary guest account with a sample dataset. */
+    const demo = useCallback(async () => {
+        const data = await startDemo()
+        await startSession(data.access_token)
+        if (data.dataset_id) localStorage.setItem('selected_dataset_id', String(data.dataset_id))
+        return data
+    }, [startSession])
+
+    const logout = useCallback(() => {
         localStorage.removeItem('token')
+        clearUserState()
         setToken(null)
         setUser(null)
-    }
+    }, [])
 
     return (
-        <AuthContext.Provider value={{ user, token, loading, login, register, logout }}>
+        <AuthContext.Provider value={{ user, token, loading, login, register, demo, logout }}>
             {children}
         </AuthContext.Provider>
     )

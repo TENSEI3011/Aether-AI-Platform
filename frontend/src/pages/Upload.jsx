@@ -1,21 +1,68 @@
 /**
  * ============================================================
- * Upload Page — Aether AI glowing drag-and-drop with schema cards
+ * Datasets Page — upload, sample datasets and dataset library
  * ============================================================
- * All API logic preserved: uploadDataset(), profile, schema display
+ *   - Drag-and-drop upload with progress, profile + schema cards
+ *   - One-click sample datasets (no file needed)
+ *   - "Your datasets" list: select, analyse or delete
  * ============================================================
  */
 
-import React, { useState, useRef } from 'react'
-import { uploadDataset } from '../api/datasets'
+import React, { useState, useRef, useEffect } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import { uploadDataset, listSamples } from '../api/datasets'
+import { getErrorMessage } from '../api/axiosClient'
+import { useDatasets } from '../hooks/useDatasets'
+
+function formatDate(iso) {
+    if (!iso) return ''
+    const d = new Date(iso.endsWith('Z') || iso.includes('+') ? iso : `${iso}Z`)
+    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+}
 
 function Upload() {
     const [file, setFile]         = useState(null)
     const [dragOver, setDragOver] = useState(false)
     const [uploading, setUploading] = useState(false)
+    const [progress, setProgress] = useState(0)
     const [result, setResult]     = useState(null)
     const [error, setError]       = useState('')
+    const [samples, setSamples]   = useState([])
+    const [loadingSample, setLoadingSample] = useState('')
     const fileInput = useRef(null)
+    const navigate = useNavigate()
+    const { datasets, selectedId, select, refresh, remove, addSample } = useDatasets()
+
+    useEffect(() => {
+        listSamples().then(setSamples).catch(() => {})
+    }, [])
+
+    const handleSample = async (key) => {
+        setLoadingSample(key); setError('')
+        try {
+            await addSample(key)
+            navigate('/query')
+        } catch (err) {
+            setError(getErrorMessage(err, 'Could not load the sample dataset.'))
+        } finally {
+            setLoadingSample('')
+        }
+    }
+
+    const handleDelete = async (ds) => {
+        if (!window.confirm(`Delete "${ds.filename}"? This cannot be undone.`)) return
+        try {
+            await remove(ds.dataset_id)
+            if (result?.dataset_id === ds.dataset_id) setResult(null)
+        } catch (err) {
+            setError(getErrorMessage(err, 'Could not delete the dataset.'))
+        }
+    }
+
+    const analyse = (id) => {
+        select(id)
+        navigate('/query')
+    }
 
     const handleDrop = (e) => {
         e.preventDefault()
@@ -26,12 +73,15 @@ function Upload() {
 
     const handleUpload = async () => {
         if (!file) return
-        setUploading(true); setError(''); setResult(null)
+        setUploading(true); setError(''); setResult(null); setProgress(0)
         try {
-            const data = await uploadDataset(file)
+            const data = await uploadDataset(file, setProgress)
             setResult(data)
+            setFile(null)
+            await refresh()
+            select(data.dataset_id)
         } catch (err) {
-            setError(err.response?.data?.detail || 'Upload failed. Please try again.')
+            setError(getErrorMessage(err, 'Upload failed. Please try again.'))
         } finally {
             setUploading(false)
         }
@@ -49,8 +99,55 @@ function Upload() {
         <div style={{ position: 'relative' }}>
             <div className="bg-orb bg-orb-1" />
 
-            <h1 className="page-title">Upload Dataset</h1>
-            <p className="page-subtitle">Upload a CSV or Excel file to begin your AI-powered analysis</p>
+            <h1 className="page-title">Datasets</h1>
+            <p className="page-subtitle">Upload a CSV or Excel file — or start instantly with a sample dataset</p>
+
+            {/* ── Sample datasets ── */}
+            {samples.length > 0 && (
+                <div className="card" style={{ marginBottom: 'var(--space-xl)' }}>
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#a6e6ff', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 'var(--space-md)' }}>
+                        ⚡ No file handy? Try a sample dataset
+                    </div>
+                    <div className="sample-grid">
+                        {samples.map((s) => (
+                            <button key={s.key} className="sample-card" onClick={() => handleSample(s.key)} disabled={!!loadingSample}>
+                                <span className="sample-card-title">
+                                    {loadingSample === s.key ? 'Loading…' : s.title}
+                                </span>
+                                <span className="sample-card-desc">{s.description}</span>
+                            </button>
+                        ))}
+                    </div>
+                </div>
+            )}
+
+            {/* ── Your datasets ── */}
+            {datasets.length > 0 && (
+                <div className="card" style={{ marginBottom: 'var(--space-xl)' }}>
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#c4c0ff', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 'var(--space-md)' }}>
+                        🗂 Your datasets ({datasets.length})
+                    </div>
+                    <div className="dataset-list">
+                        {datasets.map((ds) => (
+                            <div key={ds.dataset_id} className={`dataset-row ${ds.dataset_id === selectedId ? 'selected' : ''}`}>
+                                <div className="dataset-row-main">
+                                    <div className="dataset-row-name">{ds.filename}</div>
+                                    <div className="dataset-row-meta">
+                                        {ds.rows != null && `${Number(ds.rows).toLocaleString()} rows · ${ds.columns} columns · `}
+                                        {formatDate(ds.created_at)}
+                                    </div>
+                                </div>
+                                <button className="btn btn-primary btn-sm" onClick={() => analyse(ds.dataset_id)}>Analyse</button>
+                                <button className="btn btn-secondary btn-sm" onClick={() => handleDelete(ds)} aria-label={`Delete ${ds.filename}`}>Delete</button>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+
+            <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--color-text-muted)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 'var(--space-md)' }}>
+                ⬆ Upload your own
+            </div>
 
             {/* ── Upload Zone ── */}
             <div
@@ -94,7 +191,7 @@ function Upload() {
                         style={{ padding: '0.8rem 2.5rem', fontSize: '1rem' }}
                     >
                         {uploading ? (
-                            <><div className="spinner" style={{ width: 18, height: 18 }} /> Uploading & Validating...</>
+                            <><div className="spinner" style={{ width: 18, height: 18 }} /> {progress < 100 ? `Uploading ${progress}%` : 'Validating & profiling…'}</>
                         ) : (
                             '🚀 Upload & Validate'
                         )}
@@ -113,14 +210,9 @@ function Upload() {
             {result && (
                 <div style={{ marginTop: 'var(--space-xl)' }}>
                     {/* Success banner */}
-                    <div className="alert alert-success" style={{ marginBottom: 'var(--space-lg)', padding: '1rem 1.5rem' }}>
-                        ✅ {result.message} — Dataset ID:{' '}
-                        <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '1.1em', marginLeft: 4 }}>
-                            {result.dataset_id}
-                        </strong>
-                        <span style={{ color: 'var(--color-text-muted)', marginLeft: 12, fontSize: '0.85rem' }}>
-                            (copy this ID for queries)
-                        </span>
+                    <div className="alert alert-success" style={{ marginBottom: 'var(--space-lg)', padding: '1rem 1.5rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
+                        <span>✅ <strong>{result.filename}</strong> uploaded and validated — it's now your active dataset.</span>
+                        <Link to="/query" className="btn btn-primary btn-sm">Ask questions about it →</Link>
                     </div>
 
                     {/* Data Profile + Schema side by side */}

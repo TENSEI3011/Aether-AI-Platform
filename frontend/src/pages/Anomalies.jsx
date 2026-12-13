@@ -8,10 +8,12 @@
  */
 
 import React, { useState, useCallback } from 'react'
-import axiosClient from '../api/axiosClient'
+import axiosClient, { getErrorMessage } from '../api/axiosClient'
+import DatasetPicker from '../components/DatasetPicker'
+import { useDatasets } from '../hooks/useDatasets'
 
 function Anomalies() {
-    const [datasetId, setDatasetId]         = useState('')
+    const { selectedId: datasetId } = useDatasets()
     const [contamination, setContamination] = useState(0.05)
     const [loading, setLoading]             = useState(false)
     const [result, setResult]               = useState(null)
@@ -19,16 +21,16 @@ function Anomalies() {
 
     const handleRun = useCallback(async (e) => {
         e?.preventDefault()
-        if (!datasetId.trim()) return
+        if (!datasetId) return
         setLoading(true); setError(''); setResult(null)
         try {
             const res = await axiosClient.post('/queries/anomalies', {
-                dataset_id: datasetId.trim(),
+                dataset_id: datasetId,
                 contamination: parseFloat(contamination),
             })
             setResult(res.data)
         } catch (err) {
-            setError(err.response?.data?.detail || 'Anomaly detection failed. Please check the dataset ID.')
+            setError(getErrorMessage(err, 'Anomaly detection failed.'))
         } finally {
             setLoading(false)
         }
@@ -52,17 +54,7 @@ function Anomalies() {
                     🔬 Configure Detection
                 </div>
                 <form onSubmit={handleRun} style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-lg)', alignItems: 'flex-end' }}>
-                    <div className="input-group" style={{ flex: '1 1 200px', marginBottom: 0 }}>
-                        <label>Dataset ID</label>
-                        <input
-                            className="input-field"
-                            type="text"
-                            value={datasetId}
-                            onChange={(e) => setDatasetId(e.target.value)}
-                            placeholder="e.g. 1 (from Upload page)"
-                            required
-                        />
-                    </div>
+                    <DatasetPicker style={{ flex: '1 1 260px' }} />
                     <div className="input-group" style={{ flex: '1 1 200px', marginBottom: 0 }}>
                         <label>Contamination Rate ({(contamination * 100).toFixed(0)}%)</label>
                         <input
@@ -80,7 +72,7 @@ function Anomalies() {
                     <button
                         className="btn btn-primary"
                         type="submit"
-                        disabled={loading || !datasetId.trim()}
+                        disabled={loading || !datasetId}
                         style={{ flexShrink: 0, padding: '0.8rem 2rem' }}
                     >
                         {loading ? (

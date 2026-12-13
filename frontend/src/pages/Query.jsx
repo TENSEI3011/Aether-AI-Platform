@@ -1,22 +1,26 @@
 /**
  * ============================================================
- * Query Page — Aether AI 3-column results layout
+ * Query Page — Ask questions about a dataset in plain English
  * ============================================================
- * All logic preserved:
- *   - queryKey counter for ChartRenderer remount
- *   - askQuery() API call
- *   - VoiceRecorder integration
- *   - addPanel() to Dashboard
+ *   - Dataset picker (no more typing dataset IDs)
+ *   - Suggested questions for the selected dataset
+ *   - AI engine status (Gemini model or rule-based fallback)
+ *   - Voice input, chart override, pin to dashboard
+ *   - Conversation memory with a "new conversation" reset
  * ============================================================
  */
 
-import React, { useState, useCallback } from 'react'
-import { Link } from 'react-router-dom'
-import { askQuery } from '../api/queries'
+import React, { useState, useCallback, useEffect } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { askQuery, clearConversation } from '../api/queries'
+import { getSuggestions } from '../api/datasets'
+import { getErrorMessage } from '../api/axiosClient'
 import ChartRenderer from '../components/ChartRenderer'
 import InsightDisplay from '../components/InsightDisplay'
 import VoiceRecorder from '../components/VoiceRecorder'
+import DatasetPicker from '../components/DatasetPicker'
 import { useDashboard } from '../hooks/useDashboard'
+import { useDatasets } from '../hooks/useDatasets'
 
 const CHART_OPTIONS = [
     { value: 'auto',  label: '🔄 Auto (AI selects)' },
@@ -26,41 +30,102 @@ const CHART_OPTIONS = [
     { value: 'table', label: '📋 Data Table' },
 ]
 
+const SECTION_LABEL = {
+    fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase',
+    letterSpacing: '0.08em', marginBottom: '0.5rem',
+}
+
+function EnginePill({ engine }) {
+    if (!engine) return null
+    const fallback = engine.startsWith('keyword-stub')
+    const label = fallback ? 'Rule-based engine (AI fallback)' : `Gemini · ${engine.replace(/ \(.*\)$/, '')}`
+    const extra = engine.includes('(cached)') ? ' · cached' : engine.includes('self-corrected') ? ' · self-corrected' : ''
+    return (
+        <span className={`engine-pill ${fallback ? 'fallback' : ''}`} title={engine}>
+            <span className="dot" /> {label}{extra}
+        </span>
+    )
+}
+
 function Query() {
-    const [datasetId, setDatasetId]           = useState('')
-    const [query, setQuery]                   = useState('')
+    const { selectedId, selected } = useDatasets()
+    const [searchParams, setSearchParams] = useSearchParams()
+    // "Ask again" on the History page links here with ?q=<question>
+    const [query, setQuery]                   = useState(() => searchParams.get('q') || '')
     const [graphType, setGraphType]           = useState('auto')
     const [loading, setLoading]               = useState(false)
     const [result, setResult]                 = useState(null)
     const [error, setError]                   = useState('')
+    const [failedCode, setFailedCode]         = useState('')
     const [addedToDashboard, setAddedToDashboard] = useState(false)
     const [queryKey, setQueryKey]             = useState(0)
+    const [suggestions, setSuggestions]       = useState([])
+    const [notice, setNotice]                 = useState('')
+    const showWelcome = searchParams.get('welcome') === '1'
 
     const { addPanel } = useDashboard()
 
-    const handleSubmit = useCallback(async (e) => {
-        e?.preventDefault()
-        if (!datasetId.trim() || !query.trim()) return
+    // Drop ?q= from the URL once it has pre-filled the input
+    useEffect(() => {
+        if (!searchParams.has('q')) return
+        const next = new URLSearchParams(searchParams)
+        next.delete('q')
+        setSearchParams(next, { replace: true })
+    }, [searchParams, setSearchParams])
 
-        setResult(null); setError(''); setAddedToDashboard(false); setLoading(true)
+    // Load suggested questions whenever the dataset changes
+    useEffect(() => {
+        let cancelled = false
+        setSuggestions([])
+        setResult(null)
+        setError('')
+        if (!selectedId) return undefined
+        getSuggestions(selectedId)
+            .then((qs) => { if (!cancelled) setSuggestions(qs) })
+            .catch(() => {})
+        return () => { cancelled = true }
+    }, [selectedId])
+
+    const runQuery = useCallback(async (text) => {
+        const question = (text ?? query).trim()
+        if (!selectedId || !question) return
+        setQuery(question)
+        setResult(null); setError(''); setFailedCode(''); setNotice(''); setAddedToDashboard(false); setLoading(true)
         try {
-            const data = await askQuery(datasetId, query, graphType)
+            const data = await askQuery(selectedId, question, graphType)
             if (data.success) {
                 setResult(data)
                 setQueryKey((prev) => prev + 1)
             } else {
-                setError(data.errors?.join(', ') || 'Query failed validation')
+                setError(data.errors?.join(' · ') || 'The AI could not answer that question. Try rephrasing it.')
+                setFailedCode(data.generated_code || '')
             }
         } catch (err) {
-            setError(err.response?.data?.detail || 'Failed to process query')
+            setError(getErrorMessage(err, 'Failed to process query'))
         } finally {
             setLoading(false)
         }
-    }, [datasetId, query, graphType])
+    }, [selectedId, query, graphType])
+
+    const handleSubmit = (e) => {
+        e?.preventDefault()
+        runQuery()
+    }
 
     const handleTranscript = useCallback((transcript) => {
         setQuery(transcript)
     }, [])
+
+    const handleNewConversation = async () => {
+        if (!selectedId) return
+        try {
+            await clearConversation(selectedId)
+            setResult(null)
+            setNotice('Started a new conversation — follow-up context cleared.')
+        } catch (err) {
+            setError(getErrorMessage(err))
+        }
+    }
 
     const handleAddToDashboard = useCallback(() => {
         if (!result) return
@@ -74,6 +139,12 @@ function Query() {
         setAddedToDashboard(true)
     }, [result, addPanel])
 
+    const dismissWelcome = () => {
+        const next = new URLSearchParams(searchParams)
+        next.delete('welcome')
+        setSearchParams(next, { replace: true })
+    }
+
     return (
         <div style={{ position: 'relative' }}>
             <div className="bg-orb bg-orb-1" />
@@ -81,26 +152,28 @@ function Query() {
 
             <h1 className="page-title">Ask Your Data</h1>
             <p className="page-subtitle">
-                Type your question in plain English and get instant AI-powered charts and insights
+                Type a question in plain English — the AI writes the analysis code, validates it in a sandbox and charts the answer
             </p>
+
+            {showWelcome && (
+                <div className="alert alert-success" style={{ marginBottom: 'var(--space-lg)', display: 'flex', justifyContent: 'space-between', gap: '1rem', alignItems: 'flex-start' }}>
+                    <span>
+                        👋 <strong>Welcome to the demo!</strong> A sample retail sales dataset is loaded.
+                        Click a suggested question below, or explore <Link to="/forecast">Forecast</Link>,{' '}
+                        <Link to="/anomalies">Anomalies</Link> and <Link to="/cluster">Clustering</Link>.
+                    </span>
+                    <button className="btn-icon" onClick={dismissWelcome} aria-label="Dismiss">✕</button>
+                </div>
+            )}
 
             {/* ── Query Input Card ── */}
             <div className="card query-form-card">
-                {/* Dataset ID + Chart Type row */}
                 <div className="grid-2" style={{ marginBottom: 'var(--space-lg)' }}>
+                    <DatasetPicker />
                     <div className="input-group" style={{ marginBottom: 0 }}>
-                        <label>Dataset ID</label>
-                        <input
-                            className="input-field"
-                            type="text"
-                            value={datasetId}
-                            onChange={(e) => setDatasetId(e.target.value)}
-                            placeholder="e.g. 1 (from Upload page)"
-                        />
-                    </div>
-                    <div className="input-group" style={{ marginBottom: 0 }}>
-                        <label>Chart Type</label>
+                        <label htmlFor="chart-type">Chart Type</label>
                         <select
+                            id="chart-type"
                             className="input-field"
                             value={graphType}
                             onChange={(e) => setGraphType(e.target.value)}
@@ -112,25 +185,26 @@ function Query() {
                     </div>
                 </div>
 
-                {/* Query input + voice + submit */}
                 <form onSubmit={handleSubmit}>
-                    <div style={{ marginBottom: '0.5rem', fontSize: '0.72rem', fontWeight: 600, color: 'var(--color-text-muted)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                    <label htmlFor="nl-query" style={{ ...SECTION_LABEL, display: 'block', color: 'var(--color-text-muted)' }}>
                         Natural Language Query
-                    </div>
+                    </label>
                     <div className="query-input-row">
                         <input
+                            id="nl-query"
                             className="input-field"
                             type="text"
                             value={query}
+                            maxLength={500}
                             onChange={(e) => setQuery(e.target.value)}
-                            placeholder="e.g. Show average sales by region"
-                            disabled={loading}
+                            placeholder={selected ? `e.g. ${suggestions[0] || 'Show average sales by region'}` : 'Select or upload a dataset first'}
+                            disabled={loading || !selectedId}
                         />
                         <VoiceRecorder onTranscript={handleTranscript} />
                         <button
                             className="btn btn-primary"
                             type="submit"
-                            disabled={loading || !query.trim()}
+                            disabled={loading || !query.trim() || !selectedId}
                             style={{ flexShrink: 0, padding: '0 1.5rem', height: '46px' }}
                         >
                             {loading ? (
@@ -141,6 +215,16 @@ function Query() {
                         </button>
                     </div>
                 </form>
+
+                {suggestions.length > 0 && (
+                    <div className="chip-row" aria-label="Suggested questions">
+                        {suggestions.map((s) => (
+                            <button key={s} type="button" className="chip" disabled={loading} onClick={() => runQuery(s)}>
+                                {s}
+                            </button>
+                        ))}
+                    </div>
+                )}
             </div>
 
             {/* ── Loading ── */}
@@ -148,61 +232,72 @@ function Query() {
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '1rem', padding: '2rem' }}>
                     <div className="spinner" />
                     <span style={{ color: 'var(--color-text-muted)', fontSize: '0.9rem' }}>
-                        AI is processing your query...
+                        Generating code → validating in sandbox → executing → charting…
                     </span>
                 </div>
+            )}
+
+            {notice && !loading && (
+                <div className="alert alert-info" style={{ marginTop: 'var(--space-md)' }}>{notice}</div>
             )}
 
             {/* ── Error ── */}
             {error && (
                 <div className="alert alert-error" style={{ marginTop: 'var(--space-md)' }}>
                     ⚠ {error}
+                    {failedCode && (
+                        <code className="code-block" style={{ display: 'block', marginTop: '0.75rem' }}>{failedCode}</code>
+                    )}
                 </div>
             )}
 
             {/* ── Results: 3-column layout ── */}
             {result && (
                 <div style={{ marginTop: 'var(--space-lg)' }}>
-                    {/* Add to Dashboard bar */}
                     <div style={{
                         display: 'flex', alignItems: 'center', justifyContent: 'space-between',
                         marginBottom: 'var(--space-md)', flexWrap: 'wrap', gap: '0.75rem'
                     }}>
-                        <h2 style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--color-text-secondary)', margin: 0 }}>
-                            ✦ AI Analysis Results
-                        </h2>
-                        <div style={{ display: 'flex', gap: '0.5rem' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                            <h2 style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--color-text-secondary)', margin: 0 }}>
+                                ✦ AI Analysis Results
+                            </h2>
+                            <EnginePill engine={result.engine} />
+                            <span style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
+                                {result.result?.row_count?.toLocaleString()} rows
+                                {result.elapsed_ms != null && ` · ${(result.elapsed_ms / 1000).toFixed(1)}s`}
+                                {result.retries > 1 && ` · fixed itself after ${result.retries - 1} retr${result.retries > 2 ? 'ies' : 'y'}`}
+                            </span>
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            <button className="btn btn-secondary btn-sm" onClick={handleNewConversation} title="Forget previous questions (follow-up context)">
+                                ↺ New conversation
+                            </button>
                             <button
-                                className={`btn ${addedToDashboard ? 'btn-secondary' : 'btn-primary'}`}
+                                className={`btn btn-sm ${addedToDashboard ? 'btn-secondary' : 'btn-primary'}`}
                                 onClick={handleAddToDashboard}
                                 disabled={addedToDashboard}
-                                style={{ padding: '0.4rem 1.1rem', fontSize: '0.85rem' }}
                             >
                                 {addedToDashboard ? '✓ Pinned to Dashboard' : '📌 Add to Dashboard'}
                             </button>
                             {addedToDashboard && (
-                                <Link to="/dashboard" className="btn btn-primary" style={{ padding: '0.4rem 1.1rem', fontSize: '0.85rem' }}>
+                                <Link to="/dashboard" className="btn btn-primary btn-sm">
                                     📊 View Dashboard
                                 </Link>
                             )}
                         </div>
                     </div>
 
-                    {/* 3-column grid */}
                     <div className="query-results-grid">
                         {/* Col 1: Code + Explanation */}
                         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-md)' }}>
                             <div>
-                                <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#c4c0ff', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '0.5rem' }}>
-                                    🤖 Generated Code
-                                </div>
+                                <div style={{ ...SECTION_LABEL, color: '#c4c0ff' }}>🤖 Generated Code</div>
                                 <code className="code-block">{result.generated_code}</code>
                             </div>
                             {result.explanation && (
                                 <div>
-                                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--color-text-muted)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '0.5rem' }}>
-                                        Explanation
-                                    </div>
+                                    <div style={{ ...SECTION_LABEL, color: 'var(--color-text-muted)' }}>Explanation</div>
                                     <p style={{ fontSize: '0.85rem', color: 'var(--color-text-secondary)', lineHeight: 1.6 }}>
                                         {result.explanation}
                                     </p>
@@ -231,7 +326,7 @@ function Query() {
                         {/* Col 3: Insights */}
                         {result.insights ? (
                             <div className="card">
-                                <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#a6e6ff', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 'var(--space-md)' }}>
+                                <div style={{ ...SECTION_LABEL, color: '#a6e6ff', marginBottom: 'var(--space-md)' }}>
                                     💡 AI Insights
                                 </div>
                                 <InsightDisplay insights={result.insights} />

@@ -1,5 +1,5 @@
 /**
- * Auth API — Login, Register, and profile endpoints
+ * Auth API — Login, Register, Demo and profile endpoints
  */
 
 import axiosClient from './axiosClient'
@@ -14,9 +14,19 @@ export async function registerUser(username, email, password) {
     return res.data
 }
 
+export async function startDemo() {
+    const res = await axiosClient.post('/auth/demo')
+    return res.data
+}
+
 export async function getMe(token) {
     const res = await axiosClient.get('/auth/me', {
         headers: { Authorization: `Bearer ${token}` },
     })
+    return res.data
+}
+
+export async function getLlmStatus() {
+    const res = await axiosClient.get('/llm-status')
     return res.data
 }
