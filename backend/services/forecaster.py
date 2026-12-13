@@ -55,6 +55,23 @@ _ADDITIVE_HINTS = (
 _FREQ_ALIASES = {"D": "D", "W": "W", "M": "MS"}
 
 
+def _trim_partial_periods(series: pd.Series, first: pd.Timestamp, last: pd.Timestamp, freq: str) -> pd.Series:
+    """
+    Drop a first/last week or month that the data only partly covers (data
+    starting on a Sunday, or ending mid-month). Summing a 2-day "week" next to
+    7-day weeks creates an artificial dip that distorts the fitted trend.
+    """
+    if freq not in ("W", "M") or len(series) <= 6:
+        return series
+    period = "W-SUN" if freq == "W" else "M"
+    first_p, last_p = first.to_period(period), last.to_period(period)
+    if first.normalize() > first_p.start_time:
+        series = series.iloc[1:]
+    if last.normalize() < last_p.end_time.normalize():
+        series = series.iloc[:-1]
+    return series
+
+
 def _choose_aggregation(value_col: str, agg: str) -> str:
     if agg in ("sum", "mean"):
         return agg
@@ -110,7 +127,8 @@ def forecast_series(
         # One value per period; empty periods become NaN (min_count=1) and are dropped
         resampled = df_copy.set_index("ds")["y"].resample(_FREQ_ALIASES[freq])
         series = resampled.sum(min_count=1) if how == "sum" else resampled.mean()
-        df_copy = series.dropna().reset_index()
+        series = _trim_partial_periods(series.dropna(), df_copy["ds"].min(), df_copy["ds"].max(), freq)
+        df_copy = series.reset_index()
         df_copy.columns = ["ds", "y"]
         df_copy = df_copy.sort_values("ds").reset_index(drop=True)
     except Exception as e:
@@ -129,6 +147,13 @@ def forecast_series(
         result = _linear_trend_forecast(df_copy, periods, freq)
     if "error" not in result:
         result["aggregation"] = how
+        # A series that has never been negative (revenue, counts, AQI) cannot
+        # go below zero: clip the projection and its confidence band.
+        if float(df_copy["y"].min()) >= 0:
+            for point in result.get("forecast", []):
+                for key in ("yhat", "yhat_lower", "yhat_upper"):
+                    if key in point and point[key] is not None and point[key] < 0:
+                        point[key] = 0.0
     return result
 
 

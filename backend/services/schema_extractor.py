@@ -118,7 +118,10 @@ def extract_column_metadata(df: pd.DataFrame) -> List[Dict[str, Any]]:
 
         # ── Top categories: help LLM know valid filter values ──
         if col_type == "categorical":
-            top = series.value_counts().head(5).index.tolist()
+            # Low-cardinality columns list every value so the model (and the
+            # rule engine) know exact labels such as 'Severe'; others the top 5.
+            limit = 10 if series.nunique(dropna=True) <= 10 else 5
+            top = series.value_counts().head(limit).index.tolist()
             info["top_values"] = [str(v) for v in top]
 
         metadata.append(info)

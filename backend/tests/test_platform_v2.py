@@ -378,3 +378,92 @@ def test_clustering_and_anomalies_ignore_id_columns():
 def test_forecast_autodetect_prefers_money_over_counts():
     from services.forecaster import detect_datetime_and_numeric
     assert detect_datetime_and_numeric(_orders_frame()) == {"date_col": "order_date", "value_col": "revenue"}
+
+
+# ── Rule-based engine on the demo datasets (used when Gemini is unavailable) ──
+
+_STUB_CASES = [
+    ("retail_sales", "Which channel has the highest average revenue?",
+     "df.groupby('channel')['revenue'].mean().reset_index().nlargest(1, 'revenue')"),
+    ("retail_sales", "which product has the most orders",
+     "df['product'].value_counts().head(1).reset_index()"),
+    ("employee_analytics", "How many employees left the company per department?",
+     "df.groupby('department')['left_company'].sum().reset_index()"),
+    ("employee_analytics", "Show employees in Bangalore with performance above 4.5",
+     "df[(df['performance_score'] > 4.5) & (df['city'] == 'Bangalore')]"),
+    ("employee_analytics", "What percentage of employees work remotely?",
+     "(df['remote'].value_counts(normalize=True) * 100).round(2).reset_index()"
+     ".rename(columns={'proportion': 'percentage'})"),
+    ("employee_analytics", "which city has the most employees",
+     "df['city'].value_counts().head(1).reset_index()"),
+    ("city_air_quality", "Which 5 cities have the highest average AQI?",
+     "df.groupby('city')['aqi'].mean().reset_index().nlargest(5, 'aqi')"),
+    ("city_air_quality", "Which city had the most Severe AQI days?",
+     "df[df['aqi_category'] == 'Severe']['city'].value_counts().head(1).reset_index()"),
+    ("city_air_quality", "Show monthly average pm2_5 for Delhi",
+     "df[df['city'] == 'Delhi'].groupby(pd.to_datetime(df['date'], errors='coerce')"
+     ".dt.to_period('M').astype(str))['pm2_5'].mean().reset_index()"),
+]
+
+
+@pytest.mark.parametrize("dataset,question,expected", _STUB_CASES)
+def test_rule_engine_answers_demo_questions(dataset, question, expected):
+    from pathlib import Path
+    from llm.llm_engine import LLMEngine
+    from services.data_validator import load_dataframe
+    from services.schema_extractor import extract_schema, generate_schema_summary
+    path = Path(__file__).resolve().parents[1] / "sample_data" / f"{dataset}.csv"
+    df = load_dataframe(str(path))
+    code = LLMEngine()._stub_generate(question, generate_schema_summary(extract_schema(df)))["code"]
+    assert code == expected
+    assert validate_query(code, list(df.columns))["is_valid"]
+    assert execute_query(df, code)["success"]
+
+
+def test_every_demo_suggestion_runs_on_rule_engine():
+    from pathlib import Path
+    from llm.llm_engine import LLMEngine
+    from services.data_validator import load_dataframe
+    from services.schema_extractor import extract_schema, generate_schema_summary
+    engine = LLMEngine()
+    for key, meta in dataset_store.SAMPLE_DATASETS.items():
+        df = load_dataframe(str(Path(__file__).resolve().parents[1] / "sample_data" / f"{key}.csv"))
+        schema = generate_schema_summary(extract_schema(df))
+        for question in meta["questions"]:
+            code = engine._stub_generate(question, schema)["code"]
+            result = execute_query(df, code)
+            assert result["success"], (key, question, code, result.get("error"))
+            assert "employee_id" not in code and "order_id" not in code, (question, code)
+
+
+def test_forecast_never_projects_negative_values_for_non_negative_series():
+    from services.forecaster import forecast_series
+    rng = np.random.default_rng(3)
+    # Spiky, non-negative daily sales: a wide band would dip below zero
+    df = pd.DataFrame({
+        "day": pd.date_range("2024-01-01", periods=120, freq="D"),
+        "sales": np.where(rng.random(120) < 0.1, 5000, 50) + rng.integers(0, 20, 120),
+    })
+    result = forecast_series(df, "day", "sales", periods=14, freq="D")
+    assert result["forecast"], result
+    assert min(p["yhat_lower"] for p in result["forecast"]) >= 0
+
+
+def test_insights_name_leader_and_laggard_for_grouped_results():
+    from services.insight_generator import _statistical_insights
+    data = [{"region": "East", "revenue": 692950.0}, {"region": "West", "revenue": 551711.16},
+            {"region": "North", "revenue": 664803.58}]
+    result = _statistical_insights(data, ["region", "revenue"])
+    assert result["summary"].startswith("East has the highest 'revenue' (692,950)")
+    assert any("West" in h for h in result["highlights"])
+    assert not any("Most frequent" in h for h in result["highlights"])
+
+
+def test_forecast_drops_partial_first_and_last_weeks():
+    from services.forecaster import forecast_series
+    # 2024-01-07 is a Sunday (a 1-day first week); 2024-03-05 is a Tuesday (a 2-day last week)
+    days = pd.date_range("2024-01-07", "2024-03-05", freq="D")
+    df = pd.DataFrame({"day": days, "sales": 100.0})
+    hist = forecast_series(df, "day", "sales", periods=2, freq="W", agg="sum")["historical"]
+    assert hist[0]["ds"] == "2024-01-14" and hist[-1]["ds"] == "2024-03-03"
+    assert {p["y"] for p in hist} == {700.0}   # only full 7-day weeks remain

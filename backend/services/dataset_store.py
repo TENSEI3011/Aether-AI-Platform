@@ -48,7 +48,7 @@ SAMPLE_DATASETS: Dict[str, Dict[str, Any]] = {
             "Show monthly revenue trend",
             "Top 5 products by profit",
             "Average discount by customer segment",
-            "Which channel has the highest average order value?",
+            "Which channel has the highest average revenue?",
         ],
     },
     "employee_analytics": {

@@ -82,6 +82,33 @@ class ConversationTurn:
         return f"User asked: \"{self.query}\"\nGenerated: {self.code}"
 
 
+def _plural_forms(word: str) -> str:
+    """Regex for a word and its simple plurals: city -> city|cities, region -> region|regions."""
+    forms = [re.escape(word) + "(?:s|es)?"]
+    if len(word) > 2 and word.endswith("y"):
+        forms.append(re.escape(word[:-1]) + "ies")
+    return "(?:" + "|".join(forms) + ")"
+
+
+# Nouns that mean "count the rows" in "which city has the most employees / days"
+_COUNT_NOUNS = re.compile(
+    r"\b(?:most|fewest|least|highest number of|lowest number of)\b(?:\s+[\w-]+){0,2}?\s+"
+    r"(?:days|times|rows|records|entries|employees|people|staff|customers|users|cases|members|students|patients)\b")
+
+_PERIODS = {"daily": "D", "weekly": "W", "monthly": "M", "yearly": "Y", "annual": "Y", "annually": "Y"}
+
+
+def _looks_like_id(col: str) -> bool:
+    """Identifier columns (employee_id, id, order id) are never useful groupings."""
+    name = col.lower()
+    return name == "id" or name.endswith(("_id", " id", "-id")) or name.startswith(("id_", "id "))
+
+
+# Measures that are naturally summed when ranking groups; others are averaged
+_ADDITIVE_MEASURES = ("revenue", "sales", "amount", "total", "profit", "cost", "spend",
+                      "units", "quantity", "qty", "count", "orders", "volume", "visits")
+
+
 def _words(*forms: str) -> re.Pattern:
     """Whole-word matcher, e.g. _words('sum', 'total') matches 'total' but not 'summary'."""
     return re.compile(r"\b(?:" + "|".join(forms) + r")\b")
@@ -186,6 +213,11 @@ class LLMEngine:
             except Exception:  # older SDKs without HttpOptions
                 self.client = genai.Client(api_key=self.api_key)
             logger.info("LLMEngine: Gemini active | models: %s", ", ".join(self.models))
+            if not self.api_key.startswith("AIza"):
+                logger.warning(
+                    "LLMEngine: GEMINI_API_KEY does not look like a Gemini API key "
+                    "(keys from https://aistudio.google.com/apikey start with 'AIza'); "
+                    "Google may reject it and the rule-based engine will be used.")
             if _SEMANTIC_AVAILABLE:
                 logger.info("LLMEngine: Semantic column matching enabled")
         else:
@@ -283,7 +315,7 @@ class LLMEngine:
         if code in (401, 403) or "api key not valid" in lowered or "api_key_invalid" in lowered \
                 or "permission" in lowered:
             self.key_invalid = True
-            return "API key rejected"
+            return "API key rejected - create a new key at https://aistudio.google.com/apikey"
         if code is not None and code >= 500:
             self._cooldown_until[model] = time.time() + 15
             return "server error"
@@ -381,11 +413,14 @@ class LLMEngine:
                     result = self._gemini_generate(natural_query, enriched_schema, history)
                     self._store_cache(ck, result)
                 except LLMUnavailableError as e:
+                    # The cause (quota, bad key, outage) is for the operator, not
+                    # visitors: it is logged and exposed via /api/llm-status.
+                    logger.warning("LLMEngine: falling back to rule engine: %s", e)
                     result = self._stub_generate(natural_query, enriched_schema)
                     result["engine"] = "keyword-stub (fallback)"
                     result["explanation"] = (
-                        f"{result['explanation']}. (AI model temporarily unavailable — "
-                        f"answered by the built-in rule engine: {e})"
+                        f"{result['explanation']} (answered by the built-in rule engine "
+                        f"while the AI model is unavailable)"
                     )
         else:
             result = self._stub_generate(natural_query, enriched_schema)
@@ -546,18 +581,39 @@ class LLMEngine:
         numeric_cols = columns.get("numeric", [])
         categorical_cols = columns.get("categorical", [])
         datetime_cols = columns.get("datetime", [])
+        boolean_cols = columns.get("boolean", [])
         top_values = self._extract_top_values(schema)
 
+        groupable = [c for c in categorical_cols if not _looks_like_id(c)] or categorical_cols
+        id_cols = [c for c in categorical_cols if c not in groupable]
+
         mentioned_numeric = self._find_mentioned_column(q, numeric_cols)
-        mentioned_categorical = self._find_mentioned_column(q, categorical_cols)
+        # "employees" means rows, not the employee_id column: ID columns count
+        # as mentioned only when named explicitly ("employee_id", "employee id").
+        mentioned_categorical = self._find_mentioned_column(q, groupable) or next(
+            (c for c in id_cols
+             if re.search(rf"\b(?:{re.escape(c.lower())}|{re.escape(c.lower().replace('_', ' '))}s?)\b", q)),
+            None)
+        mentioned_flag = self._find_mentioned_flag(q, boolean_cols)
 
         num = mentioned_numeric or (numeric_cols[0] if numeric_cols else None)
-        cat = mentioned_categorical or (categorical_cols[0] if categorical_cols else None)
+        cat = mentioned_categorical or (groupable[0] if groupable else None)
         dt = datetime_cols[0] if datetime_cols else None
         wants_group = bool(_KW["group"].search(q)) and bool(cat)
 
-        n_match = re.search(r"\b(?:top|first|bottom|last|lowest|highest)\s+(\d{1,3})\b", q)
+        n_match = re.search(
+            r"\b(?:top|first|bottom|last|lowest|highest|which|what|the|show|list|find|name|give me)\s+(\d{1,3})\b", q)
         top_n = min(int(n_match.group(1)), 500) if n_match else 10
+        if not n_match and re.search(r"\bwhich \w+ (?:has|had|is|was|gets|got|made|makes)\b", q):
+            top_n = 1  # "which region has the highest revenue" -> a single winner
+
+        # Ranking groups: "which 5 cities have the highest average aqi"
+        rank_dir = None
+        if not _KW["frequent"].search(q):
+            if _KW["max"].search(q):
+                rank_dir = "nlargest"
+            elif _KW["min"].search(q):
+                rank_dir = "nsmallest"
 
         code: Optional[str] = None
         explanation: Optional[str] = None
@@ -585,6 +641,13 @@ class LLMEngine:
 
         # ── 3. Row filters: "sales above 500", "region North" ──
         filter_code, filter_expl = self._detect_filter(q, mentioned_numeric, top_values)
+
+        # Time-bucketed code groups by a Series built from df[...]; pandas
+        # aligns it on the index, so a row filter can still be prefixed.
+        filter_safe = False
+        period_word = next((w for w in _PERIODS if re.search(rf"\b{w}\b", q)), None)
+        count_mode = bool(rank_dir and mentioned_categorical and
+                          (mentioned_numeric is None or _COUNT_NOUNS.search(q)))
 
         # ── 4. Intent matching ────────────────────────────
         if _KW["missing"].search(q):
@@ -614,6 +677,51 @@ class LLMEngine:
             else:
                 code = "df.describe()"
                 explanation = "Descriptive statistics for anomaly overview"
+
+        elif mentioned_flag and (_KW["percentage"].search(q) or re.search(r"\brate\b", q)):
+            if wants_group or mentioned_categorical:
+                code = f"(df.groupby({cat!r})[{mentioned_flag!r}].mean() * 100).round(2).reset_index()"
+                explanation = f"Percentage of rows where '{mentioned_flag}' is true, per '{cat}'"
+            else:
+                code = (f"(df[{mentioned_flag!r}].value_counts(normalize=True) * 100).round(2)"
+                        f".reset_index().rename(columns={{'proportion': 'percentage'}})")
+                explanation = f"Share of rows where '{mentioned_flag}' is true vs false"
+
+        elif mentioned_flag and _KW["how_many"].search(q):
+            if wants_group or mentioned_categorical:
+                code = f"df.groupby({cat!r})[{mentioned_flag!r}].sum().reset_index()"
+                explanation = f"Number of rows where '{mentioned_flag}' is true, per '{cat}'"
+            else:
+                code = f"df[{mentioned_flag!r}].sum()"
+                explanation = f"Number of rows where '{mentioned_flag}' is true"
+
+        elif count_mode:
+            if rank_dir == "nlargest":
+                code = f"df[{mentioned_categorical!r}].value_counts().head({top_n}).reset_index()"
+            else:
+                code = f"df[{mentioned_categorical!r}].value_counts().nsmallest({top_n}).reset_index()"
+            explanation = f"'{mentioned_categorical}' values ranked by number of rows"
+
+        elif period_word and dt and num and (mentioned_numeric or _KW["trend"].search(q)):
+            agg = "mean" if _KW["average"].search(q) else "sum"
+            freq = _PERIODS[period_word]
+            code = (f"df.groupby(pd.to_datetime(df[{dt!r}], errors='coerce')"
+                    f".dt.to_period({freq!r}).astype(str))[{num!r}].{agg}().reset_index()")
+            explanation = f"{period_word.capitalize()} {'average' if agg == 'mean' else 'total'} of '{num}'"
+            filter_safe = True
+
+        elif rank_dir and mentioned_numeric and mentioned_categorical and not _KW["how_many"].search(q):
+            if _KW["average"].search(q):
+                agg = "mean"
+            elif _KW["sum"].search(q) or any(h in mentioned_numeric.lower() for h in _ADDITIVE_MEASURES):
+                agg = "sum"
+            else:
+                agg = "mean"
+            code = (f"df.groupby({mentioned_categorical!r})[{mentioned_numeric!r}].{agg}()"
+                    f".reset_index().{rank_dir}({top_n}, {mentioned_numeric!r})")
+            label = "Top" if rank_dir == "nlargest" else "Bottom"
+            kind = "average" if agg == "mean" else "total"
+            explanation = f"{label} {top_n} '{mentioned_categorical}' by {kind} '{mentioned_numeric}'"
 
         elif _KW["average"].search(q):
             if wants_group and num:
@@ -677,6 +785,7 @@ class LLMEngine:
                 code = (f"df.groupby(pd.to_datetime(df[{dt!r}], errors='coerce')"
                         f".dt.to_period('M').astype(str))[{num!r}].sum().reset_index()")
                 explanation = f"Monthly trend of '{num}' (use the Forecast page for predictions)"
+                filter_safe = True
             elif num and cat:
                 code = f"df.groupby({cat!r})[{num!r}].mean().reset_index()"
                 explanation = f"'{num}' across '{cat}'"
@@ -706,12 +815,16 @@ class LLMEngine:
         if filter_code:
             if code is None or code.startswith(("df.head", "df.describe")):
                 code, explanation = filter_code, f"Rows where {filter_expl}"
-            elif code.startswith(("df.", "df[")) and len(re.findall(r"\bdf\b", code)) == 1:
+            elif code.startswith(("df.", "df[")) and (filter_safe or len(re.findall(r"\bdf\b", code)) == 1):
                 # Apply the aggregation to the filtered rows
                 code = filter_code + code[2:]
                 explanation = f"{explanation} (where {filter_expl})"
 
         # ── 6. Fallbacks ──────────────────────────────────
+        if code is None and mentioned_flag and not (mentioned_numeric or mentioned_categorical):
+            code = f"df[df[{mentioned_flag!r}] == True]"
+            explanation = f"Rows where '{mentioned_flag}' is true"
+
         if code is None:
             if mentioned_numeric and mentioned_categorical:
                 code = f"df.groupby({mentioned_categorical!r})[{mentioned_numeric!r}].mean().reset_index()"
@@ -746,8 +859,28 @@ class LLMEngine:
         mentioned_numeric: Optional[str],
         top_values: Dict[str, List[str]],
     ) -> Tuple[Optional[str], Optional[str]]:
-        """Detect a simple row filter in the question."""
-        # Numeric comparison: "sales above 5000", "price < 20"
+        """Detect row filters in the question; a numeric comparison and a category value are combined."""
+        conditions: List[Tuple[str, str]] = []
+        numeric_cond = self._numeric_condition(q, mentioned_numeric)
+        if numeric_cond:
+            conditions.append(numeric_cond)
+        # Categorical value mentioned by name: "sales in the North region"
+        for col, values in top_values.items():
+            hit = next((v for v in sorted(values, key=len, reverse=True)
+                        if len(v) >= 2 and re.search(rf"\b{re.escape(v.lower())}\b", q)), None)
+            if hit:
+                conditions.append((f"df[{col!r}] == {hit!r}", f"{col} is {hit}"))
+                break
+        if not conditions:
+            return None, None
+        if len(conditions) == 1:
+            cond, expl = conditions[0]
+            return f"df[{cond}]", expl
+        return ("df[" + " & ".join(f"({c})" for c, _ in conditions) + "]",
+                " and ".join(e for _, e in conditions))
+
+    def _numeric_condition(self, q: str, mentioned_numeric: Optional[str]) -> Optional[Tuple[str, str]]:
+        """Numeric comparison: "sales above 5000", "price < 20"."""
         if mentioned_numeric:
             for pattern, op in _COMPARATORS:
                 m = pattern.search(q)
@@ -759,15 +892,19 @@ class LLMEngine:
                         continue
                     value_repr = int(value) if value.is_integer() else value
                     return (
-                        f"df[df[{mentioned_numeric!r}] {op} {value_repr}]",
+                        f"df[{mentioned_numeric!r}] {op} {value_repr}",
                         f"{mentioned_numeric} {op} {value_repr}",
                     )
-        # Categorical value mentioned by name: "sales in the North region"
-        for col, values in top_values.items():
-            for value in values:
-                if len(value) >= 2 and re.search(rf"\b{re.escape(value.lower())}\b", q):
-                    return f"df[df[{col!r}] == {value!r}]", f"{col} is {value}"
-        return None, None
+        return None
+
+    def _find_mentioned_flag(self, query: str, flag_cols: List[str]) -> Optional[str]:
+        """Find a true/false column named in the query: 'remotely' -> remote, 'left' -> left_company."""
+        for col in sorted(flag_cols, key=len, reverse=True):
+            tokens = [t for t in re.split(r"[_\W]+", col.lower()) if len(t) >= 3 and t not in ("is", "has", "the")]
+            if re.search(rf"\b{re.escape(col.lower().replace('_', ' '))}\b", query) or \
+                    any(re.search(rf"\b{re.escape(t)}(?:s|es|ly|ed)?\b", query) for t in tokens[:1]):
+                return col
+        return None
 
     # ---------------------------------------------------------
     # Helpers
@@ -781,12 +918,12 @@ class LLMEngine:
         for col in sorted_cols:
             col_lower = col.lower()
             col_space = col_lower.replace("_", " ")
-            if re.search(rf"\b{re.escape(col_lower)}\b", query) or re.search(rf"\b{re.escape(col_space)}s?\b", query):
+            if re.search(rf"\b{re.escape(col_lower)}\b", query) or re.search(rf"\b{_plural_forms(col_space)}\b", query):
                 return col
         # Token match: "revenue" → "total_revenue_usd"
         for col in sorted_cols:
             tokens = [t for t in re.split(r"[_\W]+", col.lower()) if len(t) >= 3]
-            if any(re.search(rf"\b{re.escape(t)}s?\b", query) for t in tokens):
+            if any(re.search(rf"\b{_plural_forms(t)}\b", query) for t in tokens):
                 return col
         return None
 
