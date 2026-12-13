@@ -1,140 +1,167 @@
-# Aether AI — Generative AI Analysis Platform
+# Aether AI — Ask your data questions in plain English
 
-> A full-stack intelligent data analysis platform that enables non-technical users to query datasets using **natural language** (text or voice), powered by **Google Gemini 2.0 Flash**.
+Upload a CSV or Excel file and ask questions by typing or speaking, for example *"total revenue by region"*, *"top 5 products by profit"* or *"which cities have AQI above 200?"*. Aether AI turns the question into pandas code with Google Gemini, checks the code against a strict allowlist, runs it in a sandbox, and returns a chart, a table and plain-English insights. Built-in ML tools add anomaly detection, clustering and time-series forecasting.
 
-[![Tests](https://img.shields.io/badge/tests-405%20passed-brightgreen)](./backend/tests)
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://python.org)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.104%2B-009688)](https://fastapi.tiangolo.com)
+**Live demo:** _add your Render URL here after deploying (see [DEPLOYMENT.md](DEPLOYMENT.md))_. Click **"Try the live demo"**. No sign-up is needed: it opens a guest account with a sample retail dataset already loaded.
+
+[![CI](https://github.com/TENSEI3011/Aether-AI-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/TENSEI3011/Aether-AI-Platform/actions/workflows/ci.yml)
+![Tests](https://img.shields.io/badge/tests-455%20passing-brightgreen)
+![Python](https://img.shields.io/badge/python-3.12-blue)
+![React](https://img.shields.io/badge/react-19-61dafb)
 
 ---
 
-## Architecture Overview
+## Features
 
+| | |
+|---|---|
+| **Natural-language analytics** | Questions become pandas code (Gemini), then a chart, a data table and written insights. Follow-up questions keep conversational context ("now only for the West region"). |
+| **Voice input** | Uses browser speech recognition where available. Otherwise the server transcribes audio with Gemini, Whisper or Google STT. |
+| **Safe code execution** | LLM output never runs directly. An AST allowlist validator plus a restricted-builtins sandbox block imports, file and network I/O, dunder access and string-dispatched methods (details below). |
+| **Anomaly detection** | Isolation Forest across all meaningful numeric columns, falling back to z-scores. Row-ID columns are excluded automatically. |
+| **Clustering** | K-Means with elbow-method selection of *k*, PCA for wide data, and per-cluster profiles. |
+| **Forecasting** | Resamples to daily, weekly or monthly totals or averages, then fits Prophet (if installed) or a linear trend with confidence bands. |
+| **Dashboard** | Pin any answer to a personal dashboard. |
+| **One-click demo** | Guest accounts with sample datasets, removed automatically after 24 h. |
+| **Resilient AI layer** | Fails over across several Gemini models, tracks per-model quotas, backs off on HTTP 429 and caches responses. If every model is unavailable, a rule-based engine still answers common questions. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U[Browser<br/>React 19 + Recharts] -->|HTTPS / JWT| API
+
+    subgraph Container["Single Docker container"]
+        API[FastAPI] --> Static[Built React app]
+        API --> Pipe
+        subgraph Pipe["Query pipeline"]
+            direction TB
+            P1[Prompt + schema + history] --> P2[Gemini<br/>multi-model failover]
+            P2 --> P3[AST validator<br/>allowlist]
+            P3 --> P4[Sandboxed executor<br/>restricted builtins]
+            P4 --> P5[Chart selector + insights]
+            P4 -. "invalid / runtime error → self-correction retry" .-> P2
+        end
+        API --> ML[Isolation Forest · K-Means · Forecast]
+    end
+
+    API --> DB[(PostgreSQL / Neon<br/>users · datasets · query log)]
+    P2 --> G[Google Gemini API]
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                      FRONTEND (React/Vite)                  │
-│  Login ─ Dashboard ─ Upload ─ Query ─ Charts ─ History      │
-└───────────────────────┬─────────────────────────────────────┘
-                        │ REST API (JWT Auth)
-┌───────────────────────▼─────────────────────────────────────┐
-│                      BACKEND (FastAPI)                       │
-│                                                              │
-│  ┌──────────┐  ┌──────────────┐  ┌────────────────────────┐ │
-│  │ Auth     │  │ Dataset      │  │ Query Pipeline          │ │
-│  │ (JWT)    │  │ Upload +     │  │ NL → LLM → Validate →  │ │
-│  │          │  │ Validate +   │  │ Execute → Visualize →   │ │
-│  │          │  │ Schema       │  │ Insight                 │ │
-│  └──────────┘  └──────────────┘  └────────────────────────┘ │
-│                                                              │
-│  ┌─────────────────────────────────────────────────────────┐ │
-│  │ ML Services: Anomaly Detection · Clustering · Forecast  │ │
-│  └─────────────────────────────────────────────────────────┘ │
-│                                                              │
-│  ┌─────────────────────────────────────────────────────────┐ │
-│  │ Voice: STT (Whisper) ←→ TTS (pyttsx3)                  │ │
-│  └─────────────────────────────────────────────────────────┘ │
-└──────────────────────────────────────────────────────────────┘
-```
 
-## Tech Stack
+**Request flow for a question:**
 
-| Layer       | Technology                                       |
-|-------------|--------------------------------------------------|
-| Frontend    | React 18, Vite, Recharts                         |
-| Backend     | FastAPI, SQLAlchemy, Pandas                       |
-| Auth        | JWT (python-jose, bcrypt)                        |
-| LLM         | Google Gemini 2.0 Flash (free tier, 15 req/min)  |
-| ML          | scikit-learn (Isolation Forest, K-Means, PCA)    |
-| Voice       | Whisper (STT), pyttsx3 (TTS)                     |
-| Database    | SQLite (swap to PostgreSQL for production)        |
+1. The API loads the dataset from the database. An in-process LRU cache avoids re-parsing it on every request.
+2. The prompt includes the column schema, sample values and the last few turns of the conversation.
+3. Gemini returns a short pandas expression.
+4. The validator parses the expression into an AST. It rejects every node, name and attribute outside the allowlist, and checks that referenced columns exist.
+5. If the code is rejected or fails at run time, the error is sent back to the model to correct it, with up to 3 attempts in total.
+6. The code runs against a copy of the DataFrame, in a namespace that holds only `df`, `pd`, `np` and safe builtins.
+7. The result is converted to JSON, a chart type is chosen from the result's shape, and insights are generated.
 
-## Quick Start
+### Security model for LLM-generated code
 
-### Prerequisites
-- Python 3.10+
-- Node.js 18+
-- pip, npm
+| Threat | Mitigation |
+|---|---|
+| `import os`, `exec`, `open`, `__import__` | Import, def, loop, with and try nodes are rejected; builtins are replaced with a safe subset. |
+| Sandbox escape via `().__class__.__mro__` | Any attribute starting with `_` is rejected, as is any string containing `__`. |
+| File and network I/O through pandas (`pd.read_csv(url)`, `df.to_csv(path)`) | `read_*` is blocked; only an allowlist of in-memory `to_*` methods is permitted. |
+| Indirect calls (`df.apply('to_pickle')`, `getattr`) | String dispatch to `apply`, `agg`, `pipe` and similar methods is checked, and `getattr` is not available. |
+| `df.query()` / `df.eval()` string evaluation | Blocked outright. |
+| Resource exhaustion (`10**10**10`, giant repeats) | Power and multiplication by large constants are rejected; code length is capped. |
+| Abuse of the public demo | Sliding-window rate limits on auth, queries, uploads and demo sign-ups; upload size caps; per-user dataset limits. |
+| Cross-user access | Every dataset lookup is scoped to its owner; tests cover reading, querying and deleting another user's data. |
 
-### 1. Clone & configure environment
+The test suite includes more than 25 known sandbox-escape payloads.
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Frontend | React 19, Vite 7, React Router 7, Recharts, Axios. Signed-in pages are code-split. |
+| Backend | FastAPI, SQLAlchemy 2, Pydantic v2, pandas, NumPy |
+| AI | Google Gemini via `google-genai` (default `gemini-3.5-flash-lite`, with fallbacks) |
+| ML | scikit-learn (Isolation Forest, K-Means, PCA), optional Prophet |
+| Auth | JWT (python-jose) and bcrypt |
+| Data | PostgreSQL (Neon) in production, SQLite locally. Uploaded files are stored in the database, so the app stays stateless. |
+| DevOps | Multi-stage Dockerfile, Render Blueprint, GitHub Actions (tests, build, container smoke test) |
+
+## Run locally
+
+**Prerequisites:** Python 3.12, Node 20+, and a free Gemini API key from <https://aistudio.google.com/apikey>. Without a key the app still runs and uses its rule-based engine.
+
 ```bash
-git clone <repo-url>
-cd <repo-folder>
-cp .env.example .env
-# Edit .env: set GEMINI_API_KEY and generate a new SECRET_KEY
-# python -c "import secrets; print(secrets.token_hex(32))"
-```
+git clone https://github.com/TENSEI3011/Aether-AI-Platform.git
+cd Aether-AI-Platform
+cp .env.example .env          # set GEMINI_API_KEY; SECRET_KEY is auto-generated in development
 
-### 2. Backend
-```bash
+# Backend  →  http://localhost:8000/docs
 cd backend
-pip install -r requirements.txt
-uvicorn main:app --reload --host 0.0.0.0 --port 8000
-```
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+uvicorn main:app --reload
 
-### 3. Frontend
-```bash
-cd frontend
-npm install
+# Frontend →  http://localhost:5173  (proxies /api to :8000)
+cd ../frontend
+npm ci
 npm run dev
 ```
 
-Visit **http://localhost:5173** — API docs at **http://localhost:8000/docs**.
+The optional extras are local Whisper speech-to-text, MiniLM embeddings for column matching, and Prophet. Install them with `pip install -r backend/requirements-ml.txt`. Every one of them has a built-in fallback.
 
-## Running Tests
+**With Docker** (app plus PostgreSQL, the same layout as production):
+
+```bash
+docker compose up --build     # → http://localhost:8000
+```
+
+## Tests
 
 ```bash
 cd backend
-pytest tests/ -v
+python -m pytest -q
 ```
 
-All **405 tests** across 14 test files pass. Coverage includes:
-- Data pipeline (file loading, profiling, schema extraction)
-- ML services (anomaly detection, clustering, forecasting)
-- Query engine (validation, execution, semantic matching)
-- API endpoints (auth, upload, query, history)
-- LLM & prompts (templates, stub generation, memory)
-- Visualization & E2E pipeline
-- Security (injection prevention, cross-user isolation)
-- SDLC design compliance & MLOps monitoring
+455 tests cover:
 
-## Folder Structure
+- the data pipeline: encodings, delimiters, profiling and schema extraction;
+- the ML services;
+- the query validator, including the sandbox-escape payloads above;
+- the executor and the API endpoints;
+- auth, rate limiting and cross-user isolation;
+- LLM failover, using a fake Gemini client;
+- prompt templates, visualization selection and end-to-end pipelines;
+- architecture rules, for example that the service layer never imports the web framework.
+
+The tests are hermetic: they make no network calls and need no API key.
+
+## Deploy
+
+The project deploys as one container to Render's free tier, with Neon's free PostgreSQL as the database. [DEPLOYMENT.md](DEPLOYMENT.md) has the full walkthrough, which takes about 10 minutes.
+
+## Project structure
 
 ```
-ROOT/
-├── frontend/          # React (Vite) application
-│   └── src/
-│       ├── api/       # HTTP client & service modules
-│       ├── components/# Reusable UI components
-│       ├── context/   # React Context (Auth)
-│       ├── hooks/     # Custom hooks
-│       ├── pages/     # Page components
-│       ├── styles/    # CSS files
-│       └── utils/     # Helper functions
-├── backend/           # FastAPI application
-│   ├── api/           # Route handlers
-│   ├── auth/          # JWT authentication
-│   ├── core/          # App configuration
-│   ├── database/      # SQLAlchemy models & session
-│   ├── llm/           # LLM integration (Gemini)
-│   ├── services/      # Business logic & ML services
-│   ├── tests/         # pytest test suite (405 tests)
-│   ├── voice/         # Speech-to-Text / Text-to-Speech
-│   └── utils/         # Shared utilities
-├── datasets/          # Uploaded datasets (gitignored)
-├── logs/              # Runtime logs (gitignored)
-├── .env.example       # Environment variable template (copy to .env)
-├── docker-compose.yml # Container orchestration
-└── README.md
+backend/
+  api/            REST routes (datasets, queries, voice) + rate limiting
+  auth/           JWT auth, registration, guest demo accounts
+  core/           settings (pydantic-settings)
+  database/       SQLAlchemy models + session
+  llm/            Gemini engine (failover, quotas, cache) + prompt templates
+  services/       pipeline + ML: validator, executor, forecaster, clustering, …
+  sample_data/    demo datasets (generated by scripts/generate_sample_data.py)
+  tests/          pytest suite
+frontend/
+  src/pages/      Datasets, Ask AI, Dashboard, History, Anomalies, Clusters, Forecast
+  src/context/    auth, selected-dataset and dashboard state
+Dockerfile        multi-stage build (React → FastAPI static)
+render.yaml       Render Blueprint
 ```
 
-## Key Design Principles
+## Project documents
 
-1. **Security First** — LLM output is never executed directly; it passes through a deterministic AST validation layer that blocks dangerous operations (`os`, `subprocess`, `exec`, file writes, etc.).
-2. **Separation of Concerns** — Frontend handles UI only; all business logic lives in backend services.
-3. **Modularity** — Each backend module is independently testable and replaceable.
-4. **Read-Only Execution** — Queries run on in-memory DataFrame copies; original data is never mutated.
-5. **Graceful Degradation** — Every ML service (Gemini, Whisper, Prophet, scikit-learn) has a deterministic fallback so the platform works without optional dependencies.
+Design and academic material lives in [`docs/`](docs): the [project overview](docs/PROJECT_OVERVIEW.md), the [system architecture](docs/diagrams/system_architecture.png), [data-flow](docs/diagrams/dfd_level_1.png) and [activity](docs/diagrams/activity_diagram.png) diagrams, the [edge-case test plan](docs/EDGE_CASE_TESTING.md) and the [team contributions](docs/TEAM_CONTRIBUTIONS.md).
 
 ## License
 
-Academic project — all rights reserved.
+Academic project. All rights reserved.
