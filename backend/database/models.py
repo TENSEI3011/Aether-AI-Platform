@@ -6,7 +6,7 @@ Defines the User and QueryLog tables.
 ============================================================
 """
 
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, LargeBinary
 from sqlalchemy.sql import func
 
 from database.session import Base
@@ -43,8 +43,22 @@ class Dataset(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     filename = Column(String(255), nullable=False)           # Original filename
-    filepath = Column(Text, nullable=False)                  # Absolute path on disk
+    filepath = Column(Text, nullable=False)                  # Storage key (legacy: path on disk)
     schema_json = Column(Text, nullable=True)                # JSON-encoded schema dict
     schema_summary = Column(Text, nullable=True)             # Human-readable schema summary
     profile_json = Column(Text, nullable=True)               # JSON-encoded data profile
     created_at = Column(DateTime, server_default=func.now())
+
+
+class DatasetFile(Base):
+    """
+    Raw bytes of an uploaded dataset.
+
+    Stored in the database (not on local disk) so uploads survive
+    restarts on hosts with an ephemeral filesystem (Render, Docker).
+    Kept in its own table so listing datasets never loads file blobs.
+    """
+    __tablename__ = "dataset_files"
+
+    dataset_id = Column(Integer, ForeignKey("datasets.id", ondelete="CASCADE"), primary_key=True)
+    data = Column(LargeBinary, nullable=False)

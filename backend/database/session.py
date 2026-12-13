@@ -3,8 +3,8 @@
 Database Session — SQLAlchemy engine and session factory
 ============================================================
 Provides a reusable `get_db` dependency for FastAPI routes.
-Uses SQLite for simplicity; swap DATABASE_URL for PostgreSQL
-in production.
+Uses SQLite locally and PostgreSQL (e.g. Neon) in production —
+switch by setting DATABASE_URL.
 ============================================================
 """
 
@@ -13,13 +13,21 @@ from sqlalchemy.orm import sessionmaker, declarative_base
 
 from core.config import settings
 
-# ── Engine & Session ──────────────────────────────────────
-# check_same_thread is a SQLite-only arg — omit it for other DBs (e.g. PostgreSQL)
-_connect_args = {"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(
-    settings.DATABASE_URL,
-    connect_args=_connect_args,
-)
+_url = settings.database_url
+
+if _url.startswith("sqlite"):
+    # check_same_thread is a SQLite-only arg
+    engine = create_engine(_url, connect_args={"check_same_thread": False})
+else:
+    # Serverless Postgres (Neon) closes idle connections: pre-ping and
+    # recycle so a sleeping app never hands out a dead connection.
+    engine = create_engine(
+        _url,
+        pool_pre_ping=True,
+        pool_recycle=300,
+        pool_size=5,
+        max_overflow=5,
+    )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 

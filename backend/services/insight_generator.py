@@ -15,12 +15,6 @@ from typing import Dict, Any, List
 
 logger = logging.getLogger(__name__)
 
-try:
-    from google.genai import types as genai_types
-    _GENAI_TYPES_AVAILABLE = True
-except ImportError:
-    _GENAI_TYPES_AVAILABLE = False
-
 from core.config import settings
 
 
@@ -51,32 +45,23 @@ def generate_insights(
             "engine": "none",
         }
 
-    # ── Reuse the singleton LLMEngine client (avoids creating a new client per request) ──
+    # ── Reuse the singleton LLMEngine (shared quota, cache and model failover) ──
     from llm.llm_engine import llm_engine
-    use_gemini = llm_engine.use_gemini
 
     # ── Also build the statistical highlights (always computed) ──
     statistical = _statistical_insights(data, columns)
 
-    if use_gemini:
+    if llm_engine.use_gemini and settings.AI_INSIGHTS_ENABLED:
         try:
             prompt = _build_insight_prompt(natural_query, data, columns)
-            response = llm_engine.client.models.generate_content(
-                model=settings.GEMINI_MODEL,
-                contents=prompt,
-                config=genai_types.GenerateContentConfig(
-                    temperature=0.3,       # Slightly lower for more factual insights
-                    max_output_tokens=512, # Doubled: 256 was cutting insights mid-sentence
-                ),
-            )
-            ai_summary = response.text.strip()
-
-            return {
-                "summary": ai_summary,
-                "highlights": statistical["highlights"],  # keep stats too
-                "row_count": len(data),
-                "engine": "gemini",
-            }
+            ai_summary = llm_engine.generate_text(prompt, temperature=0.3, max_output_tokens=1024)
+            if ai_summary:
+                return {
+                    "summary": ai_summary,
+                    "highlights": statistical["highlights"],  # keep stats too
+                    "row_count": len(data),
+                    "engine": "gemini",
+                }
         except Exception as e:
             logger.warning("InsightGenerator: Gemini error: %s — using statistical fallback", e)
 

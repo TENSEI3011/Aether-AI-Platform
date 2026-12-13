@@ -2,19 +2,23 @@
 ============================================================
 LLM Engine — Generates Pandas code from natural language
 ============================================================
-PRIMARY:  Google Gemini 3.5 Flash (free tier)
-FALLBACK: Keyword-matching stub (when no API key is set)
+PRIMARY:  Google Gemini (model configurable, default Flash-Lite)
+          with automatic multi-model failover
+FALLBACK: Rule-based keyword engine (no API key / quota exhausted)
 
-ENHANCEMENTS ADDED:
+ENHANCEMENTS:
+  ✅ Multi-model failover — if a model is retired (404), rate
+     limited (429) or out of daily quota, the next model in
+     GEMINI_FALLBACK_MODELS is tried automatically.
+  ✅ Quota guard — per-model daily budget + cooldowns that honour
+     the API's retry delay, so the free tier is never hammered.
   ✅ Conversation Memory (Multi-turn ICL) — last N Q&A pairs
      are injected into the prompt for context-aware queries.
-  ✅ Semantic Column Matching — uses MiniLM embeddings to
-     find the closest column even if the name doesn't match.
+  ✅ Semantic Column Matching — uses MiniLM embeddings (when
+     installed) to find the closest column name.
   ✅ Self-Correction Retry — on code failure, the error is
-     fed back to Gemini to get a corrected version (up to 3x).
-
-Set GEMINI_API_KEY in your .env to enable real AI.
-Get a free key at: https://aistudio.google.com/apikey
+     fed back to Gemini to get a corrected version.
+  ✅ Response cache — identical questions don't spend quota.
 
 IMPORTANT:
   - The LLM ONLY generates code strings
@@ -25,24 +29,25 @@ IMPORTANT:
 
 import os
 import re
+import time
 import hashlib
 import logging
+import threading
 from datetime import date
-from typing import Dict, Any, List, Optional
-from collections import deque
+from typing import Dict, Any, List, Optional, Tuple
+from collections import deque, OrderedDict
 
 logger = logging.getLogger(__name__)
 
 # ── Response cache (saves API calls for duplicate queries) ────
-# Key: sha256(query + schema), Value: last API response dict
-_RESPONSE_CACHE: Dict[str, Dict[str, Any]] = {}
-_CACHE_MAX_SIZE = 200  # evict oldest when full
+_RESPONSE_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_CACHE_MAX_SIZE = 200
 
-# ── Daily quota tracker ───────────────────────────────────────
-_daily_quota: Dict[str, int] = {}  # {"YYYY-MM-DD": count}
-_DAILY_LIMIT = 19  # stay 1 below hard limit (20) for safety
+# ── Daily usage per model: {"YYYY-MM-DD": {model: count}} ────
+_daily_usage: Dict[str, Dict[str, int]] = {}
+_usage_lock = threading.Lock()
 
-# -- Use the new google.genai SDK (replaces deprecated google.generativeai) --
+# -- google.genai SDK --
 try:
     from google import genai
     from google.genai import types as genai_types
@@ -60,6 +65,10 @@ except ImportError:
 from core.config import settings
 
 
+class LLMUnavailableError(RuntimeError):
+    """Raised when no Gemini model can serve the request right now."""
+
+
 # ── Conversation History Entry ────────────────────────────
 class ConversationTurn:
     """Represents one round of Q&A in a conversation."""
@@ -73,93 +82,263 @@ class ConversationTurn:
         return f"User asked: \"{self.query}\"\nGenerated: {self.code}"
 
 
+def _words(*forms: str) -> re.Pattern:
+    """Whole-word matcher, e.g. _words('sum', 'total') matches 'total' but not 'summary'."""
+    return re.compile(r"\b(?:" + "|".join(forms) + r")\b")
+
+
+# Keyword groups for the rule-based fallback (whole words only)
+_KW = {
+    "missing":     _words("missing", "null", "nulls", "nan", "na", "empty", "blank"),
+    "unique":      _words("unique", "distinct"),
+    "how_many":    _words("how many", "number of", "count", "counts", "count of"),
+    "correlation": _words("correlation", "correlations", "correlate", "correlated", "relationship"),
+    "describe":    _words("describe", "summary", "summarize", "summarise", "statistics", "stats", "overview"),
+    "average":     _words("average", "averages", "mean", "avg"),
+    "sum":         _words("sum", "total", "totals"),
+    "group":       _words("by", "per", "each", "group", "grouped", "across", "for every"),
+    "frequent":    _words("most common", "most frequent", "most popular", "popular", "frequency", "frequencies"),
+    "max":         _words("max", "maximum", "highest", "top", "largest", "biggest", "best", "most"),
+    "min":         _words("min", "minimum", "lowest", "bottom", "smallest", "worst", "least", "fewest"),
+    "anomaly":     _words("anomaly", "anomalies", "anomalous", "outlier", "outliers", "unusual"),
+    "trend":       _words("forecast", "predict", "prediction", "future", "trend", "trends",
+                          "over time", "timeline", "time series", "monthly", "daily", "weekly", "yearly"),
+    "cluster":     _words("cluster", "clusters", "clustering", "segment", "segments"),
+    "distribution": _words("distribution", "spread", "breakdown", "share", "percentage", "proportion"),
+    "percentage":  _words("percentage", "percent", "proportion", "share"),
+    "compare":     _words("compare", "comparison", "versus", "vs"),
+    "show":        _words("show", "display", "list", "view", "see", "give", "filter", "only",
+                          "where", "rows", "records", "preview", "sample"),
+}
+
+_COMPARATORS = [
+    (re.compile(r"(?:>=|at least|no less than)\s*(-?\d[\d,]*\.?\d*)"), ">="),
+    (re.compile(r"(?:<=|at most|no more than)\s*(-?\d[\d,]*\.?\d*)"), "<="),
+    (re.compile(r"(?:>|greater than|more than|above|over|exceeds?|higher than)\s*(-?\d[\d,]*\.?\d*)"), ">"),
+    (re.compile(r"(?:<|less than|fewer than|below|under|lower than)\s*(-?\d[\d,]*\.?\d*)"), "<"),
+    (re.compile(r"(?:==|=|equals?|equal to|is exactly)\s*(-?\d[\d,]*\.?\d*)"), "=="),
+]
+
+# Maps a geography keyword → (country name, known cities)
+_GEO_FILTERS = [
+    (_words("indian", "india"), ("India", [
+        "Mumbai", "Delhi", "Bangalore", "Chennai", "Kolkata", "Hyderabad", "Pune",
+        "Ahmedabad", "Jaipur", "Lucknow", "Surat", "Kanpur", "Nagpur", "Visakhapatnam",
+        "Bhopal", "Patna", "Vadodara", "Indore", "Coimbatore", "Kochi", "Guwahati",
+        "Chandigarh", "Srinagar", "Mysore", "Agra", "Nashik", "Varanasi", "Rajkot",
+        "Amritsar", "Vijayawada"])),
+    (re.compile(r"\b(?:american|usa|united states)\b|\bus (?:cities|city|states?)\b"), ("United States", [
+        "New York", "Los Angeles", "Chicago", "Houston", "Phoenix", "Philadelphia",
+        "San Antonio", "San Diego", "Dallas", "San Jose", "Austin", "Jacksonville"])),
+    (_words("chinese", "china"), ("China", [
+        "Shanghai", "Beijing", "Guangzhou", "Shenzhen", "Chengdu", "Tianjin", "Wuhan",
+        "Chongqing", "Nanjing", "Xi'an"])),
+    (_words("japanese", "japan"), ("Japan", [
+        "Tokyo", "Osaka", "Yokohama", "Nagoya", "Sapporo", "Kobe", "Kyoto", "Fukuoka",
+        "Kawasaki", "Saitama"])),
+    (_words("brazilian", "brazil"), ("Brazil", [
+        "São Paulo", "Rio de Janeiro", "Belo Horizonte", "Brasília", "Fortaleza",
+        "Salvador", "Manaus", "Curitiba"])),
+]
+_GEO_COLUMN_HINTS = ("city", "country", "location", "place", "town", "nation")
+
+
+def _extract_code(raw: str) -> str:
+    """Pull the code out of a model response (handles ``` fences and labels)."""
+    raw = (raw or "").strip()
+    fenced = re.search(r"```(?:python|py)?\s*\n?(.*?)```", raw, re.DOTALL)
+    code = fenced.group(1) if fenced else raw
+    code = re.sub(r"^\s*(?:code|answer|python)\s*:\s*", "", code.strip(), flags=re.IGNORECASE)
+    return code.strip().strip("`").strip()
+
+
 class LLMEngine:
     """
-    LLM integration for natural-language to Pandas code generation.
+    LLM integration for natural-language → Pandas code generation.
 
-    Uses Google Gemini 2.5 Flash when GEMINI_API_KEY is set in .env.
-    Falls back to keyword-matching stub when no key is available.
-
-    Supports conversation memory (ICL), self-correction, and response
-    caching to preserve the free-tier daily quota (20 req/day).
+    Uses Google Gemini when GEMINI_API_KEY is set, trying each model in
+    settings.gemini_models until one succeeds. Falls back to a rule-based
+    keyword engine when no key is set or every model is unavailable.
     """
 
     def __init__(self, memory_size: int = 5):
-        self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        self.api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
 
         self.use_gemini = _GEMINI_SDK_AVAILABLE and bool(self.api_key)
         self.is_stub = not self.use_gemini
+        self.models: List[str] = settings.gemini_models
+        self.key_invalid = False
+        self.last_model_used: Optional[str] = None
+        self.last_error: Optional[str] = None
+
+        # Per-model health: retired models and rate-limit cooldowns
+        self._retired_models: set = set()
+        self._cooldown_until: Dict[str, float] = {}
 
         # ── Conversation Memory ───────────────────────────
-        # Stores the last `memory_size` Q&A turns per session.
-        # keyed by session_id (user_id or dataset_id)
         self._memory: Dict[str, deque] = {}
         self._memory_size = memory_size
 
         if self.use_gemini:
-            self.client = genai.Client(api_key=self.api_key)
-            logger.info(
-                "LLMEngine: %s loaded — real AI active | today's quota used: %d/%d",
-                settings.GEMINI_MODEL,
-                self._quota_used_today(),
-                _DAILY_LIMIT,
-            )
+            try:
+                http_options = genai_types.HttpOptions(timeout=30_000)  # milliseconds
+                self.client = genai.Client(api_key=self.api_key, http_options=http_options)
+            except Exception:  # older SDKs without HttpOptions
+                self.client = genai.Client(api_key=self.api_key)
+            logger.info("LLMEngine: Gemini active | models: %s", ", ".join(self.models))
             if _SEMANTIC_AVAILABLE:
                 logger.info("LLMEngine: Semantic column matching enabled")
         else:
             self.client = None
             if not _GEMINI_SDK_AVAILABLE:
-                logger.warning("LLMEngine: google-genai not installed — using stub")
+                logger.warning("LLMEngine: google-genai not installed — using keyword engine")
             else:
-                logger.warning("LLMEngine: GEMINI_API_KEY not set or invalid — using stub fallback")
+                logger.warning("LLMEngine: GEMINI_API_KEY not set — using keyword engine")
 
     # ---------------------------------------------------------
-    # Quota & Cache Helpers
+    # Quota helpers
     # ---------------------------------------------------------
 
     @staticmethod
-    def _quota_used_today() -> int:
-        """Return how many real Gemini calls were made today."""
-        today = str(date.today())
-        return _daily_quota.get(today, 0)
+    def _usage_today() -> Dict[str, int]:
+        return _daily_usage.setdefault(str(date.today()), {})
 
-    @staticmethod
-    def _quota_exceeded() -> bool:
-        today = str(date.today())
-        return _daily_quota.get(today, 0) >= _DAILY_LIMIT
+    def _quota_used(self, model: str) -> int:
+        return self._usage_today().get(model, 0)
 
-    @staticmethod
-    def _increment_quota() -> None:
-        today = str(date.today())
-        _daily_quota[today] = _daily_quota.get(today, 0) + 1
-        logger.info(
-            "LLMEngine: Gemini API call #%d today (limit %d)",
-            _daily_quota[today],
-            _DAILY_LIMIT,
+    def _quota_used_today(self) -> int:
+        """Total Gemini calls made today across all models."""
+        return sum(self._usage_today().values())
+
+    def _increment_quota(self, model: str) -> None:
+        with _usage_lock:
+            today = str(date.today())
+            # Drop stale days so the dict never grows unbounded
+            for day in [d for d in _daily_usage if d != today]:
+                del _daily_usage[day]
+            usage = _daily_usage.setdefault(today, {})
+            usage[model] = usage.get(model, 0) + 1
+
+    def _model_available(self, model: str) -> bool:
+        return (
+            model not in self._retired_models
+            and self._cooldown_until.get(model, 0) <= time.time()
+            and self._quota_used(model) < settings.GEMINI_DAILY_LIMIT
         )
 
+    def _gemini_ready(self) -> bool:
+        return self.use_gemini and not self.key_invalid and any(
+            self._model_available(m) for m in self.models
+        )
+
+    # ---------------------------------------------------------
+    # Cache helpers
+    # ---------------------------------------------------------
+
     @staticmethod
-    def _cache_key(query: str, schema: str) -> str:
-        return hashlib.sha256(f"{query}|{schema}".encode()).hexdigest()
+    def _cache_key(*parts: str) -> str:
+        return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
     @staticmethod
     def _get_cached(cache_key: str) -> Optional[Dict[str, Any]]:
         hit = _RESPONSE_CACHE.get(cache_key)
         if hit:
+            _RESPONSE_CACHE.move_to_end(cache_key)
             logger.info("LLMEngine: Cache HIT — skipping API call (quota preserved)")
-            cached = dict(hit)  # shallow copy
-            cached["engine"] += " (cached)"
+            cached = dict(hit)
+            cached["engine"] = f"{hit['engine']} (cached)"
             return cached
         return None
 
     @staticmethod
     def _store_cache(cache_key: str, result: Dict[str, Any]) -> None:
-        global _RESPONSE_CACHE
-        if len(_RESPONSE_CACHE) >= _CACHE_MAX_SIZE:
-            # evict the oldest entry
-            oldest = next(iter(_RESPONSE_CACHE))
-            del _RESPONSE_CACHE[oldest]
         _RESPONSE_CACHE[cache_key] = dict(result)
+        _RESPONSE_CACHE.move_to_end(cache_key)
+        while len(_RESPONSE_CACHE) > _CACHE_MAX_SIZE:
+            _RESPONSE_CACHE.popitem(last=False)
+
+    # ---------------------------------------------------------
+    # Gemini transport with failover
+    # ---------------------------------------------------------
+
+    def _handle_api_error(self, model: str, error: Exception) -> str:
+        """Classify an API error, update model health, return a short reason."""
+        code = getattr(error, "code", None)
+        message = str(error)
+        lowered = message.lower()
+
+        if code == 404 or "not found" in lowered or "is not supported" in lowered:
+            self._retired_models.add(model)
+            return "model not available"
+        if code == 429 or "resource_exhausted" in lowered or "quota" in lowered:
+            retry = re.search(r"retry(?:Delay|_delay)?['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", message, re.I)
+            if "perday" in lowered.replace("_", "").replace(" ", ""):
+                delay = 3600.0
+            elif retry:
+                delay = float(retry.group(1)) + 1
+            else:
+                delay = 60.0
+            self._cooldown_until[model] = time.time() + delay
+            return f"rate limited (retry in {int(delay)}s)"
+        if code in (401, 403) or "api key not valid" in lowered or "api_key_invalid" in lowered \
+                or "permission" in lowered:
+            self.key_invalid = True
+            return "API key rejected"
+        if code is not None and code >= 500:
+            self._cooldown_until[model] = time.time() + 15
+            return "server error"
+        return f"error: {message[:120]}"
+
+    def _call_gemini(self, prompt: Any, temperature: float, max_output_tokens: int) -> Tuple[str, str]:
+        """
+        Send a prompt to the first healthy model.
+        Returns (response_text, model_name); raises LLMUnavailableError.
+        """
+        if not self.use_gemini or self.key_invalid:
+            raise LLMUnavailableError("Gemini is not configured")
+
+        reasons = []
+        for model in self.models:
+            if not self._model_available(model):
+                continue
+            try:
+                self._increment_quota(model)
+                response = self.client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=genai_types.GenerateContentConfig(
+                        temperature=temperature,
+                        # Thinking tokens count towards this limit on newer
+                        # models, so leave generous headroom.
+                        max_output_tokens=max_output_tokens,
+                        top_p=0.9,
+                    ),
+                )
+                text = (getattr(response, "text", None) or "").strip()
+                if not text:
+                    raise ValueError("empty response")
+                self.last_model_used = model
+                self.last_error = None
+                return text, model
+            except Exception as e:  # noqa: BLE001 — any failure → try next model
+                reason = self._handle_api_error(model, e) if not isinstance(e, ValueError) else str(e)
+                logger.warning("LLMEngine: %s failed (%s)", model, reason)
+                reasons.append(f"{model}: {reason}")
+                if self.key_invalid:
+                    break
+
+        if not reasons:
+            reasons.append("daily AI quota reached")
+        self.last_error = "; ".join(reasons)
+        raise LLMUnavailableError(self.last_error)
+
+    def generate_text(self, prompt: Any, temperature: float = 0.3, max_output_tokens: int = 1024) -> Optional[str]:
+        """Free-form generation (insights, audio transcription). Returns None when unavailable."""
+        try:
+            text, _ = self._call_gemini(prompt, temperature, max_output_tokens)
+            return text
+        except LLMUnavailableError:
+            return None
 
     # ---------------------------------------------------------
     # Public API
@@ -175,18 +354,12 @@ class LLMEngine:
         """
         Convert a natural language query into Pandas code.
 
-        Parameters:
-            natural_query: The user question
-            schema_summary: Schema context string from schema_extractor
-            column_names:   List of actual column names (for semantic matching)
-            session_id:     User/dataset ID for conversation memory
-
         Returns:
             {
                 "code": str,         # Generated Pandas code
                 "confidence": float, # 0.0-1.0
                 "explanation": str,  # Human-readable explanation
-                "engine": str        # "gemini-3.5-flash" or "keyword-stub"
+                "engine": str        # model name or "keyword-stub"
             }
         """
         # ── Semantic schema enrichment ────────────────────
@@ -199,26 +372,21 @@ class LLMEngine:
             except Exception as e:
                 logger.warning("LLMEngine: Semantic enrichment failed: %s", e)
 
-        if self.use_gemini:
-            # ── Check response cache first (saves daily quota) ────
-            ck = self._cache_key(natural_query, enriched_schema)
-            cached = self._get_cached(ck)
-            if cached:
-                result = cached
-            elif self._quota_exceeded():
-                logger.warning(
-                    "LLMEngine: Daily Gemini quota (%d) reached — using stub fallback",
-                    _DAILY_LIMIT,
-                )
-                result = self._stub_generate(natural_query, enriched_schema)
-                result["explanation"] = (
-                    f"Daily Gemini quota ({_DAILY_LIMIT} calls) reached. "
-                    "Using keyword-stub. Quota resets at midnight."
-                )
-            else:
-                result = self._gemini_generate(natural_query, enriched_schema, session_id)
-                if result.get("engine", "").endswith("-correction") is False and result.get("engine") != "stub-fallback":
+        if self.use_gemini and not self.key_invalid:
+            history = self._history_context(session_id)
+            ck = self._cache_key(natural_query.strip().lower(), enriched_schema, history)
+            result = self._get_cached(ck)
+            if result is None:
+                try:
+                    result = self._gemini_generate(natural_query, enriched_schema, history)
                     self._store_cache(ck, result)
+                except LLMUnavailableError as e:
+                    result = self._stub_generate(natural_query, enriched_schema)
+                    result["engine"] = "keyword-stub (fallback)"
+                    result["explanation"] = (
+                        f"{result['explanation']}. (AI model temporarily unavailable — "
+                        f"answered by the built-in rule engine: {e})"
+                    )
         else:
             result = self._stub_generate(natural_query, enriched_schema)
 
@@ -244,24 +412,9 @@ class LLMEngine:
     ) -> Dict[str, Any]:
         """
         Self-Correction: ask the LLM to fix its previous failed code.
-
         ML Concept: Agentic LLM Loop — feed the error back as context.
-
-        Parameters:
-            error_message:  The Python exception that was raised
-            previous_code:  The code that failed
-
-        Returns: same structure as generate_code()
         """
-        correction_query = (
-            f"The previous Pandas code failed with error: {error_message!r}\n"
-            f"The failing code was: {previous_code}\n"
-            f"Original question: {natural_query}\n"
-            f"Please write CORRECTED Pandas code that avoids this error."
-        )
-
-        if self.use_gemini:
-            # ── Use the dedicated correction prompt (not the normal code-gen one)
+        if self.use_gemini and not self.key_invalid:
             from llm.prompt_templates import build_correction_prompt
             correction_prompt = build_correction_prompt(
                 natural_query=natural_query,
@@ -270,30 +423,20 @@ class LLMEngine:
                 error_message=error_message,
             )
             try:
-                response = self.client.models.generate_content(
-                    model=settings.GEMINI_MODEL,
-                    contents=correction_prompt,
-                    config=genai_types.GenerateContentConfig(
-                        temperature=0.05,   # Low temp for correction — be precise
-                        max_output_tokens=1024,
-                        top_p=0.9,
-                    ),
-                )
-                raw = response.text.strip()
-                raw = re.sub(r"^```(?:python)?\n?", "", raw)
-                raw = re.sub(r"\n?```$", "", raw)
-                code = raw.strip()
-                if not code or "df" not in code:
-                    raise ValueError(f"Gemini returned invalid correction: {repr(code)}")
-                return {
-                    "code": code,
-                    "confidence": 0.90,
-                    "explanation": f"[Corrected] Fixed: {error_message[:80]!r}",
-                    "engine": f"{settings.GEMINI_MODEL}-correction",
-                }
-            except Exception as e:
-                logger.warning("LLMEngine: Correction failed: %s — falling back to stub", e)
-        return self._stub_generate(natural_query, schema_summary)
+                raw, model = self._call_gemini(correction_prompt, temperature=0.05, max_output_tokens=2048)
+                code = _extract_code(raw)
+                if code and "df" in code:
+                    return {
+                        "code": code,
+                        "confidence": 0.90,
+                        "explanation": f"Self-corrected after error: {error_message[:100]}",
+                        "engine": f"{model} (self-corrected)",
+                    }
+            except LLMUnavailableError as e:
+                logger.warning("LLMEngine: Correction unavailable: %s", e)
+        result = self._stub_generate(natural_query, schema_summary)
+        result["engine"] = "keyword-stub (fallback)"
+        return result
 
     def get_memory(self, session_id: str) -> List[ConversationTurn]:
         """Return stored conversation history for a session."""
@@ -309,351 +452,287 @@ class LLMEngine:
     # Gemini Path (Real AI)
     # ---------------------------------------------------------
 
-    def _gemini_generate(
-        self,
-        natural_query: str,
-        schema_summary: str,
-        session_id: Optional[str],
-        is_correction: bool = False,
-    ) -> Dict[str, Any]:
-        """
-        Call Google Gemini to generate Pandas code.
-        Injects conversation history (ICL) into the prompt.
-        Falls back to stub if the API call fails.
-        """
-        from llm.prompt_templates import build_analysis_prompt
+    def _history_context(self, session_id: Optional[str]) -> str:
+        if not session_id or session_id not in self._memory:
+            return ""
+        turns = list(self._memory[session_id])
+        if not turns:
+            return ""
+        lines = [f"[Turn {i + 1}] {t.to_prompt_str()}" for i, t in enumerate(turns)]
+        return (
+            "CONVERSATION HISTORY (use this for context on follow-up questions):\n"
+            + "\n".join(lines)
+            + "\n\n"
+        )
 
-        # ── Build conversation history context ────────────
-        history_context = ""
-        if session_id and session_id in self._memory:
-            turns = list(self._memory[session_id])
-            if turns:
-                history_lines = [
-                    f"[Turn {i+1}] {turn.to_prompt_str()}"
-                    for i, turn in enumerate(turns)
-                ]
-                history_context = (
-                    "CONVERSATION HISTORY (use this for context on follow-up questions):\n"
-                    + "\n".join(history_lines)
-                    + "\n\n"
-                )
+    def _gemini_generate(self, natural_query: str, schema_summary: str, history_context: str) -> Dict[str, Any]:
+        """Call Gemini to generate Pandas code. Raises LLMUnavailableError."""
+        from llm.prompt_templates import build_analysis_prompt
 
         prompt = build_analysis_prompt(
             natural_query,
             schema_summary,
             conversation_history=history_context,
         )
-
-        try:
-            self._increment_quota()  # track before call
-            response = self.client.models.generate_content(
-                model=settings.GEMINI_MODEL,
-                contents=prompt,
-                config=genai_types.GenerateContentConfig(
-                    temperature=0.05 if is_correction else 0.1,
-                    max_output_tokens=1024,
-                    top_p=0.9,
-                ),
-            )
-
-            raw = response.text.strip()
-
-            # Strip markdown code fences if Gemini wraps in ```python ... ```
-            raw = re.sub(r"^```(?:python)?\n?", "", raw)
-            raw = re.sub(r"\n?```$", "", raw)
-            code = raw.strip()
-
-            # Basic sanity check -- must reference df
-            if not code or "df" not in code:
-                raise ValueError(f"Gemini returned invalid code: {repr(code)}")
-
-            return {
-                "code": code,
-                "confidence": 0.95 if is_correction else 0.92,
-                "explanation": (
-                    f"[Corrected] Generated by Gemini AI for: {natural_query!r}"
-                    if is_correction
-                    else f"Generated by Gemini AI for: {natural_query!r}"
-                ),
-                "engine": f"{settings.GEMINI_MODEL}-correction" if is_correction else settings.GEMINI_MODEL,
-            }
-
-        except Exception as e:
-            logger.warning("LLMEngine: Gemini error: %s — falling back to stub", e)
-            result = self._stub_generate(natural_query, schema_summary)
-            result["explanation"] = f"Gemini unavailable, used fallback. ({e})"
-            result["engine"] = "stub-fallback"
-            return result
+        raw, model = self._call_gemini(prompt, temperature=0.1, max_output_tokens=2048)
+        code = _extract_code(raw)
+        if not code or "df" not in code:
+            raise LLMUnavailableError(f"{model} returned no usable code")
+        return {
+            "code": code,
+            "confidence": 0.92,
+            "explanation": f"Generated by {model} for: {natural_query!r}",
+            "engine": model,
+        }
 
     # ---------------------------------------------------------
-    # Public status endpoint (for debugging / UI display)
+    # Status (for the UI and /api/llm-status)
     # ---------------------------------------------------------
 
     def get_status(self) -> Dict[str, Any]:
         """Return current engine status including quota and cache stats."""
+        now = time.time()
+        models = []
+        for m in self.models:
+            if m in self._retired_models:
+                state = "unavailable"
+            elif self._cooldown_until.get(m, 0) > now:
+                state = "cooling down"
+            elif self._quota_used(m) >= settings.GEMINI_DAILY_LIMIT:
+                state = "daily budget used"
+            else:
+                state = "ready"
+            models.append({"model": m, "status": state, "used_today": self._quota_used(m)})
+
+        ready = self._gemini_ready()
+        active = next((m["model"] for m in models if m["status"] == "ready"), None)
+        limit_total = settings.GEMINI_DAILY_LIMIT * len(self.models)
         return {
-            "engine": "gemini" if self.use_gemini else "keyword-stub",
-            "model": settings.GEMINI_MODEL if self.use_gemini else "N/A",
+            "engine": "gemini" if ready else "keyword-stub",
+            "model": (self.last_model_used or active) if ready else "N/A",
             "api_key_set": bool(self.api_key),
+            "api_key_valid": not self.key_invalid,
+            "models": models,
             "quota_used_today": self._quota_used_today(),
-            "quota_limit": _DAILY_LIMIT,
-            "quota_remaining": max(0, _DAILY_LIMIT - self._quota_used_today()),
+            "quota_limit": limit_total,
+            "quota_remaining": max(0, limit_total - self._quota_used_today()),
             "cache_size": len(_RESPONSE_CACHE),
             "cache_max": _CACHE_MAX_SIZE,
+            "last_error": self.last_error,
         }
 
     # ---------------------------------------------------------
     # Memory Management
     # ---------------------------------------------------------
 
-    def _add_to_memory(
-        self,
-        session_id: str,
-        query: str,
-        code: str,
-        explanation: str,
-    ) -> None:
+    def _add_to_memory(self, session_id: str, query: str, code: str, explanation: str) -> None:
         """Add a Q&A turn to the conversation memory."""
         if session_id not in self._memory:
             self._memory[session_id] = deque(maxlen=self._memory_size)
-        self._memory[session_id].append(
-            ConversationTurn(query, code, explanation)
-        )
+        self._memory[session_id].append(ConversationTurn(query, code, explanation))
 
     # ---------------------------------------------------------
-    # Stub / Fallback Path (Keyword Matching)
+    # Rule-based fallback (keyword matching)
     # ---------------------------------------------------------
 
     def _stub_generate(self, query: str, schema: str) -> Dict[str, Any]:
         """
-        Fallback: keyword matching + schema-aware column extraction.
-        Active only when GEMINI_API_KEY is not set.
+        Fallback: whole-word keyword matching + schema-aware column extraction.
+        Active when no Gemini key is set or every model is unavailable.
         """
-        query_lower = query.lower().strip()
+        q = re.sub(r"\s+", " ", query.lower().strip())
 
         columns = self._extract_columns_from_schema(schema)
         numeric_cols = columns.get("numeric", [])
         categorical_cols = columns.get("categorical", [])
         datetime_cols = columns.get("datetime", [])
+        top_values = self._extract_top_values(schema)
 
-        mentioned_numeric = self._find_mentioned_column(query_lower, numeric_cols)
-        mentioned_categorical = self._find_mentioned_column(query_lower, categorical_cols)
+        mentioned_numeric = self._find_mentioned_column(q, numeric_cols)
+        mentioned_categorical = self._find_mentioned_column(q, categorical_cols)
 
-        default_num = numeric_cols[0] if numeric_cols else None
-        default_cat = categorical_cols[0] if categorical_cols else None
+        num = mentioned_numeric or (numeric_cols[0] if numeric_cols else None)
+        cat = mentioned_categorical or (categorical_cols[0] if categorical_cols else None)
+        dt = datetime_cols[0] if datetime_cols else None
+        wants_group = bool(_KW["group"].search(q)) and bool(cat)
 
-        num = mentioned_numeric or default_num
-        cat = mentioned_categorical or default_cat
+        n_match = re.search(r"\b(?:top|first|bottom|last|lowest|highest)\s+(\d{1,3})\b", q)
+        top_n = min(int(n_match.group(1)), 500) if n_match else 10
 
-        code = None
-        explanation = None
+        code: Optional[str] = None
+        explanation: Optional[str] = None
 
-        # ── Geography / country filter (must be checked FIRST before generic keywords) ──
-        # Maps adjective/noun → (country_name, [known cities])
-        _GEO_FILTERS = {
-            "indian":    ("India",   ["Mumbai", "Delhi", "Bangalore", "Chennai", "Kolkata",
-                                      "Hyderabad", "Pune", "Ahmedabad", "Jaipur", "Lucknow",
-                                      "Surat", "Kanpur", "Nagpur", "Visakhapatnam", "Bhopal",
-                                      "Patna", "Vadodara", "Indore", "Coimbatore", "Kochi",
-                                      "Guwahati", "Chandigarh", "Srinagar", "Mysore", "Agra",
-                                      "Nashik", "Varanasi", "Rajkot", "Amritsar", "Vijayawada"]),
-            "india":     ("India",   ["Mumbai", "Delhi", "Bangalore", "Chennai", "Kolkata",
-                                      "Hyderabad", "Pune", "Ahmedabad", "Jaipur", "Lucknow",
-                                      "Surat", "Kanpur", "Nagpur", "Visakhapatnam", "Bhopal",
-                                      "Patna", "Vadodara", "Indore", "Coimbatore", "Kochi"]),
-            "american":  ("United States", ["New York", "Los Angeles", "Chicago", "Houston",
-                                             "Phoenix", "Philadelphia", "San Antonio", "San Diego",
-                                             "Dallas", "San Jose", "Austin", "Jacksonville"]),
-            "us":        ("United States", ["New York", "Los Angeles", "Chicago", "Houston",
-                                             "Phoenix", "Philadelphia", "San Antonio", "San Diego"]),
-            "chinese":   ("China",  ["Shanghai", "Beijing", "Guangzhou", "Shenzhen", "Chengdu",
-                                      "Tianjin", "Wuhan", "Chongqing", "Nanjing", "Xi'an"]),
-            "china":     ("China",  ["Shanghai", "Beijing", "Guangzhou", "Shenzhen", "Chengdu",
-                                      "Tianjin", "Wuhan", "Chongqing", "Nanjing", "Xi'an"]),
-            "japanese":  ("Japan",  ["Tokyo", "Osaka", "Yokohama", "Nagoya", "Sapporo",
-                                      "Kobe", "Kyoto", "Fukuoka", "Kawasaki", "Saitama"]),
-            "japan":     ("Japan",  ["Tokyo", "Osaka", "Yokohama", "Nagoya", "Sapporo",
-                                      "Kobe", "Kyoto", "Fukuoka", "Kawasaki", "Saitama"]),
-            "brazilian": ("Brazil", ["S\u00e3o Paulo", "Rio de Janeiro", "Belo Horizonte",
-                                      "Bras\u00edlia", "Fortaleza", "Salvador", "Manaus", "Curitiba"]),
-            "brazil":    ("Brazil", ["S\u00e3o Paulo", "Rio de Janeiro", "Belo Horizonte",
-                                      "Bras\u00edlia", "Fortaleza", "Salvador", "Manaus", "Curitiba"]),
-        }
+        # ── 1. Explicit "first N rows" ────────────────────
+        row_match = re.search(r"\b(?:first|top)\s+(\d{1,4})\s+(?:rows?|records?|entries|lines)\b", q)
+        if row_match:
+            n = min(int(row_match.group(1)), 500)
+            return self._stub_result(f"df.head({n})", f"First {n} rows of the dataset")
 
-        for geo_kw, (country_name, city_list) in _GEO_FILTERS.items():
-            if geo_kw in query_lower:
-                # Check if there is a 'country' column — prefer direct equality filter
-                if "country" in [c.lower() for c in categorical_cols]:
-                    country_col = next(c for c in categorical_cols if c.lower() == "country")
-                    code = f"df[df['{country_col}'].str.lower() == '{country_name.lower()}']"
-                    explanation = f"Rows where country is '{country_name}'"
-                elif cat:  # Use .isin() on the first categorical column (likely 'city')
-                    cities_repr = repr(city_list)
-                    code = f"df[df['{cat}'].isin({cities_repr})]"
-                    explanation = f"Filtered to known {country_name} cities"
-                else:
-                    code = "df.describe()"
-                    explanation = f"No city/country column found to filter {country_name}"
-                break  # Stop after first match
+        # ── 2. Geography filter (only when a city/country column exists) ──
+        geo_cols = [c for c in categorical_cols if any(h in c.lower() for h in _GEO_COLUMN_HINTS)]
+        if geo_cols:
+            for pattern, (country, cities) in _GEO_FILTERS:
+                if pattern.search(q):
+                    country_col = next((c for c in geo_cols if "country" in c.lower() or "nation" in c.lower()), None)
+                    if country_col:
+                        code = f"df[df[{country_col!r}].str.lower() == {country.lower()!r}]"
+                        explanation = f"Rows where {country_col} is {country}"
+                    else:
+                        city_col = geo_cols[0]
+                        code = f"df[df[{city_col!r}].isin({cities!r})]"
+                        explanation = f"Rows for known {country} cities"
+                    return self._stub_result(code, explanation)
 
-        # ── Keyword matching (only runs if geography filter didn't already set code) ──
-        if code is None:
-            if any(kw in query_lower for kw in ["average", "mean", "avg"]):
-                if any(kw in query_lower for kw in ["by", "per", "each", "group"]) and cat and num:
-                    code = f"df.groupby('{cat}')['{num}'].mean().reset_index()"
-                    explanation = f"Average of '{num}' grouped by '{cat}'"
-                elif num:
-                    code = f"df['{num}'].mean()"
-                    explanation = f"Overall average of '{num}'"
-                else:
-                    code = "df.describe()"
-                    explanation = "Descriptive statistics"
+        # ── 3. Row filters: "sales above 500", "region North" ──
+        filter_code, filter_expl = self._detect_filter(q, mentioned_numeric, top_values)
 
-            elif any(kw in query_lower for kw in ["sum", "total"]):
-                if any(kw in query_lower for kw in ["by", "per", "each", "group"]) and cat and num:
-                    code = f"df.groupby('{cat}')['{num}'].sum().reset_index()"
-                    explanation = f"Total '{num}' by '{cat}'"
-                elif num:
-                    code = f"df['{num}'].sum()"
-                    explanation = f"Sum of '{num}'"
-                else:
-                    code = "df.describe()"
-                    explanation = "Descriptive statistics"
+        # ── 4. Intent matching ────────────────────────────
+        if _KW["missing"].search(q):
+            code = "df.isnull().sum().reset_index().rename(columns={'index': 'column', 0: 'missing_count'})"
+            explanation = "Missing value count per column"
 
-            elif any(kw in query_lower for kw in ["count", "how many"]):
-                if cat:
-                    code = f"df['{cat}'].value_counts().reset_index()"
-                    explanation = f"Count of each '{cat}'"
-                else:
-                    code = "df.shape[0]"
-                    explanation = "Total row count"
-
-            elif any(kw in query_lower for kw in ["max", "maximum", "highest", "top", "largest", "best"]):
-                if cat and num:
-                    code = f"df.groupby('{cat}')['{num}'].max().reset_index().nlargest(10, '{num}')"
-                    explanation = f"Max '{num}' by '{cat}'"
-                elif num:
-                    code = f"df.nlargest(10, '{num}')"
-                    explanation = f"Top 10 rows by '{num}'"
-                else:
-                    code = "df.head(10)"
-                    explanation = "Top 10 rows"
-
-            elif any(kw in query_lower for kw in ["min", "minimum", "lowest", "bottom", "smallest", "worst"]):
-                if cat and num:
-                    code = f"df.groupby('{cat}')['{num}'].min().reset_index().nsmallest(10, '{num}')"
-                    explanation = f"Min '{num}' by '{cat}'"
-                elif num:
-                    code = f"df.nsmallest(10, '{num}')"
-                    explanation = f"Bottom 10 rows by '{num}'"
-                else:
-                    code = "df.head(10)"
-                    explanation = "Bottom rows"
-
-            elif any(kw in query_lower for kw in ["anomal", "outlier", "unusual", "weird"]):
-                if num:
-                    code = f"df[((df['{num}'] - df['{num}'].mean()) / df['{num}'].std()).abs() > 2]"
-                    explanation = f"Rows where '{num}' is more than 2 standard deviations from the mean"
-                else:
-                    code = "df.describe()"
-                    explanation = "Descriptive statistics for anomaly overview"
-
-            elif any(kw in query_lower for kw in ["forecast", "predict", "future", "trend"]):
-                if datetime_cols and num:
-                    dt = datetime_cols[0]
-                    code = f"df.groupby('{dt}')['{num}'].mean().reset_index()"
-                    explanation = f"Trend of '{num}' over '{dt}' (use forecast endpoint for predictions)"
-                elif num and cat:
-                    code = f"df.groupby('{cat}')['{num}'].mean().reset_index()"
-                    explanation = f"'{num}' across '{cat}'"
-                else:
-                    code = "df.head(20)"
-                    explanation = "Dataset preview"
-
-            elif any(kw in query_lower for kw in ["cluster", "group", "segment"]):
-                if num:
-                    code = f"df.groupby('{cat}')['{num}'].agg(['mean', 'count']).reset_index()" if cat else f"df['{num}'].describe()"
-                    explanation = "Grouped statistics for clustering context (use cluster endpoint for K-Means)"
-                else:
-                    code = "df.describe()"
-                    explanation = "Descriptive statistics"
-
-            elif any(kw in query_lower for kw in ["describe", "summary", "statistics", "stats", "overview"]):
-                code = "df.describe()"
-                explanation = "Descriptive statistics for all numeric columns"
-
-            elif any(kw in query_lower for kw in ["distribution", "spread", "breakdown"]):
-                if cat:
-                    code = f"df['{cat}'].value_counts().reset_index()"
-                    explanation = f"Distribution of '{cat}'"
-                elif num:
-                    code = f"df['{num}'].describe()"
-                    explanation = f"Distribution of '{num}'"
-                else:
-                    code = "df.describe()"
-                    explanation = "Distribution of all columns"
-
-            elif any(kw in query_lower for kw in ["correlation", "correlate", "relationship"]):
-                code = "df.corr(numeric_only=True)"
-                explanation = "Correlation matrix"
-
-            elif any(kw in query_lower for kw in ["trend", "over time", "timeline", "time series"]):
-                if datetime_cols and num:
-                    dt = datetime_cols[0]
-                    code = f"df.groupby('{dt}')['{num}'].mean().reset_index()"
-                    explanation = f"Trend of '{num}' over '{dt}'"
-                elif num and cat:
-                    code = f"df.groupby('{cat}')['{num}'].mean().reset_index()"
-                    explanation = f"'{num}' across '{cat}'"
-                else:
-                    code = "df.head(20)"
-                    explanation = "Dataset preview"
-
-            elif any(kw in query_lower for kw in ["compare", "comparison", "versus", "vs"]):
-                if cat and num:
-                    code = f"df.groupby('{cat}')['{num}'].mean().reset_index()"
-                    explanation = f"Comparison of '{num}' across '{cat}'"
-                else:
-                    code = "df.describe()"
-                    explanation = "Comparison statistics"
-
-            elif any(kw in query_lower for kw in ["unique", "distinct"]):
-                if cat:
-                    code = f"df['{cat}'].unique().tolist()"
-                    explanation = f"Unique values in '{cat}'"
-                else:
-                    code = "df.nunique()"
-                    explanation = "Unique count per column"
-
-            elif any(kw in query_lower for kw in ["missing", "null", "empty", "na"]):
-                code = "df.isnull().sum().reset_index().rename(columns={'index': 'column', 0: 'missing_count'})"
-                explanation = "Missing value count per column"
-
-            elif any(kw in query_lower for kw in ["show", "display", "list", "view", "see", "give", "filter", "only", "where"]):
-                if any(kw in query_lower for kw in ["all", "everything", "full"]):
-                    code = "df.head(50)"
-                    explanation = "First 50 rows"
-                elif cat and num:
-                    code = f"df.groupby('{cat}')['{num}'].mean().reset_index()"
-                    explanation = f"'{num}' by '{cat}'"
-                else:
-                    code = "df.head(20)"
-                    explanation = "First 20 rows"
-
+        elif _KW["unique"].search(q):
+            target = mentioned_categorical or cat
+            if _KW["how_many"].search(q):
+                code = f"df[{target!r}].nunique()" if target else "df.nunique()"
+                explanation = f"Number of distinct values in '{target}'" if target else "Distinct values per column"
+            elif target:
+                code = f"df[{target!r}].unique().tolist()"
+                explanation = f"Unique values in '{target}'"
             else:
-                if mentioned_numeric and mentioned_categorical:
-                    code = f"df.groupby('{mentioned_categorical}')['{mentioned_numeric}'].mean().reset_index()"
-                    explanation = f"Average '{mentioned_numeric}' by '{mentioned_categorical}'"
-                elif mentioned_categorical:
-                    code = f"df['{mentioned_categorical}'].value_counts().reset_index()"
-                    explanation = f"Distribution of '{mentioned_categorical}'"
-                elif mentioned_numeric:
-                    code = f"df['{mentioned_numeric}'].describe()"
-                    explanation = f"Statistics for '{mentioned_numeric}'"
-                else:
-                    code = "df.head(10)"
-                    explanation = "Dataset preview"
+                code = "df.nunique()"
+                explanation = "Unique count per column"
 
+        elif _KW["correlation"].search(q):
+            code = "df.corr(numeric_only=True)"
+            explanation = "Correlation matrix of numeric columns"
+
+        elif _KW["anomaly"].search(q):
+            if num:
+                code = f"df[((df[{num!r}] - df[{num!r}].mean()) / df[{num!r}].std()).abs() > 2]"
+                explanation = f"Rows where '{num}' is more than 2 standard deviations from the mean"
+            else:
+                code = "df.describe()"
+                explanation = "Descriptive statistics for anomaly overview"
+
+        elif _KW["average"].search(q):
+            if wants_group and num:
+                code = f"df.groupby({cat!r})[{num!r}].mean().reset_index()"
+                explanation = f"Average '{num}' by '{cat}'"
+            elif num:
+                code = f"df[{num!r}].mean()"
+                explanation = f"Overall average of '{num}'"
+
+        elif _KW["sum"].search(q):
+            if wants_group and num:
+                code = f"df.groupby({cat!r})[{num!r}].sum().reset_index()"
+                explanation = f"Total '{num}' by '{cat}'"
+            elif num:
+                code = f"df[{num!r}].sum()"
+                explanation = f"Total of '{num}'"
+
+        elif _KW["describe"].search(q):
+            code = "df.describe()"
+            explanation = "Descriptive statistics for all numeric columns"
+
+        elif _KW["percentage"].search(q) and cat:
+            code = (f"(df[{cat!r}].value_counts(normalize=True) * 100).round(2)"
+                    f".reset_index().rename(columns={{'proportion': 'percentage'}})")
+            explanation = f"Percentage share of each '{cat}'"
+
+        elif _KW["how_many"].search(q):
+            if wants_group or mentioned_categorical:
+                code = f"df[{cat!r}].value_counts().reset_index()"
+                explanation = f"Count of rows for each '{cat}'"
+            elif filter_code:
+                code = f"len({filter_code})"
+                explanation = f"Number of rows where {filter_expl}"
+                filter_code = None
+            else:
+                code = "len(df)"
+                explanation = "Total row count"
+
+        elif _KW["frequent"].search(q) and cat:
+            code = f"df[{cat!r}].value_counts().head({top_n}).reset_index()"
+            explanation = f"Most common values of '{cat}'"
+
+        elif _KW["max"].search(q):
+            if wants_group and num:
+                code = f"df.groupby({cat!r})[{num!r}].sum().reset_index().nlargest({top_n}, {num!r})"
+                explanation = f"Top {top_n} '{cat}' by total '{num}'"
+            elif num:
+                code = f"df.nlargest({top_n}, {num!r})"
+                explanation = f"Top {top_n} rows by '{num}'"
+
+        elif _KW["min"].search(q):
+            if wants_group and num:
+                code = f"df.groupby({cat!r})[{num!r}].sum().reset_index().nsmallest({top_n}, {num!r})"
+                explanation = f"Bottom {top_n} '{cat}' by total '{num}'"
+            elif num:
+                code = f"df.nsmallest({top_n}, {num!r})"
+                explanation = f"Bottom {top_n} rows by '{num}'"
+
+        elif _KW["trend"].search(q):
+            if dt and num:
+                code = (f"df.groupby(pd.to_datetime(df[{dt!r}], errors='coerce')"
+                        f".dt.to_period('M').astype(str))[{num!r}].sum().reset_index()")
+                explanation = f"Monthly trend of '{num}' (use the Forecast page for predictions)"
+            elif num and cat:
+                code = f"df.groupby({cat!r})[{num!r}].mean().reset_index()"
+                explanation = f"'{num}' across '{cat}'"
+
+        elif _KW["cluster"].search(q):
+            if num and cat:
+                code = f"df.groupby({cat!r})[{num!r}].agg(['mean', 'count']).reset_index()"
+                explanation = "Grouped statistics (use the Clustering page for K-Means)"
+            elif num:
+                code = f"df[{num!r}].describe()"
+                explanation = f"Statistics for '{num}'"
+
+        elif _KW["distribution"].search(q):
+            if mentioned_numeric and not mentioned_categorical:
+                code = f"df[{num!r}].describe()"
+                explanation = f"Distribution of '{num}'"
+            elif cat:
+                code = f"df[{cat!r}].value_counts().reset_index()"
+                explanation = f"Distribution of '{cat}'"
+
+        elif _KW["compare"].search(q):
+            if cat and num:
+                code = f"df.groupby({cat!r})[{num!r}].mean().reset_index()"
+                explanation = f"Comparison of average '{num}' across '{cat}'"
+
+        # ── 5. Apply a detected row filter ────────────────
+        if filter_code:
+            if code is None or code.startswith(("df.head", "df.describe")):
+                code, explanation = filter_code, f"Rows where {filter_expl}"
+            elif code.startswith(("df.", "df[")) and len(re.findall(r"\bdf\b", code)) == 1:
+                # Apply the aggregation to the filtered rows
+                code = filter_code + code[2:]
+                explanation = f"{explanation} (where {filter_expl})"
+
+        # ── 6. Fallbacks ──────────────────────────────────
+        if code is None:
+            if mentioned_numeric and mentioned_categorical:
+                code = f"df.groupby({mentioned_categorical!r})[{mentioned_numeric!r}].mean().reset_index()"
+                explanation = f"Average '{mentioned_numeric}' by '{mentioned_categorical}'"
+            elif mentioned_categorical:
+                code = f"df[{mentioned_categorical!r}].value_counts().reset_index()"
+                explanation = f"Distribution of '{mentioned_categorical}'"
+            elif mentioned_numeric:
+                code = f"df[{mentioned_numeric!r}].describe()"
+                explanation = f"Statistics for '{mentioned_numeric}'"
+            elif _KW["show"].search(q) or not numeric_cols:
+                code = "df.head(20)"
+                explanation = "First 20 rows of the dataset"
+            else:
+                code = "df.describe()"
+                explanation = "Descriptive statistics"
+
+        return self._stub_result(code, explanation)
+
+    @staticmethod
+    def _stub_result(code: str, explanation: str) -> Dict[str, Any]:
         return {
             "code": code,
             "confidence": 0.75,
@@ -661,18 +740,53 @@ class LLMEngine:
             "engine": "keyword-stub",
         }
 
+    def _detect_filter(
+        self,
+        q: str,
+        mentioned_numeric: Optional[str],
+        top_values: Dict[str, List[str]],
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Detect a simple row filter in the question."""
+        # Numeric comparison: "sales above 5000", "price < 20"
+        if mentioned_numeric:
+            for pattern, op in _COMPARATORS:
+                m = pattern.search(q)
+                if m:
+                    raw = m.group(1).replace(",", "")
+                    try:
+                        value = float(raw)
+                    except ValueError:
+                        continue
+                    value_repr = int(value) if value.is_integer() else value
+                    return (
+                        f"df[df[{mentioned_numeric!r}] {op} {value_repr}]",
+                        f"{mentioned_numeric} {op} {value_repr}",
+                    )
+        # Categorical value mentioned by name: "sales in the North region"
+        for col, values in top_values.items():
+            for value in values:
+                if len(value) >= 2 and re.search(rf"\b{re.escape(value.lower())}\b", q):
+                    return f"df[df[{col!r}] == {value!r}]", f"{col} is {value}"
+        return None, None
+
     # ---------------------------------------------------------
     # Helpers
     # ---------------------------------------------------------
 
-    def _find_mentioned_column(self, query: str, column_list: List[str]) -> str:
+    def _find_mentioned_column(self, query: str, column_list: List[str]) -> Optional[str]:
+        """Find a column named in the query (exact name first, then name tokens)."""
         if not column_list:
             return None
         sorted_cols = sorted(column_list, key=len, reverse=True)
         for col in sorted_cols:
             col_lower = col.lower()
             col_space = col_lower.replace("_", " ")
-            if col_lower in query or col_space in query:
+            if re.search(rf"\b{re.escape(col_lower)}\b", query) or re.search(rf"\b{re.escape(col_space)}s?\b", query):
+                return col
+        # Token match: "revenue" → "total_revenue_usd"
+        for col in sorted_cols:
+            tokens = [t for t in re.split(r"[_\W]+", col.lower()) if len(t) >= 3]
+            if any(re.search(rf"\b{re.escape(t)}s?\b", query) for t in tokens):
                 return col
         return None
 
@@ -683,11 +797,13 @@ class LLMEngine:
             if not line.startswith("- "):
                 continue
             content = line[2:]
-            paren_idx = content.find("(")
+            paren_idx = content.find(" (")
             if paren_idx == -1:
-                continue
+                paren_idx = content.find("(")
+                if paren_idx == -1:
+                    continue
             col_name = content[:paren_idx].strip()
-            rest = content[paren_idx + 1:]
+            rest = content[paren_idx:].lstrip(" (")
             close_paren = rest.find(")")
             if close_paren == -1:
                 continue
@@ -695,6 +811,17 @@ class LLMEngine:
             if col_type in columns:
                 columns[col_type].append(col_name)
         return columns
+
+    @staticmethod
+    def _extract_top_values(schema: str) -> Dict[str, List[str]]:
+        """Parse "- region (categorical): top values: ['North', 'South']" lines."""
+        values: Dict[str, List[str]] = {}
+        for line in schema.split("\n"):
+            m = re.match(r"\s*-\s*(.+?)\s*\(categorical\):\s*top values:\s*\[(.*?)\]", line)
+            if m:
+                pairs = re.findall(r"'([^']+)'|\"([^\"]+)\"", m.group(2))
+                values[m.group(1)] = [a or b for a, b in pairs]
+        return values
 
 
 # -- Module-level singleton --

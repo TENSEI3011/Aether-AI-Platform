@@ -11,6 +11,18 @@ Provides reusable DataFrames covering:
 ============================================================
 """
 
+import os
+
+# ── Hermetic test environment ─────────────────────────────
+# Set BEFORE any app module is imported (pydantic settings read env at import):
+#   • no real Gemini calls (the keyword engine is deterministic and free)
+#   • a throwaway SQLite DB instead of the developer's database.db
+#   • rate limiting off (tests fire many requests from one client)
+os.environ["GEMINI_API_KEY"] = ""
+os.environ["DATABASE_URL"] = "sqlite:///./test_app.db"
+os.environ["RATE_LIMIT_ENABLED"] = "false"
+os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-0123456789")
+
 import pytest
 import pandas as pd
 import numpy as np

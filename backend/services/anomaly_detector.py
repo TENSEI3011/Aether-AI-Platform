@@ -19,6 +19,8 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Any, List, Optional
 
+from services.feature_utils import numeric_feature_columns
+
 logger = logging.getLogger(__name__)
 
 # ── Try scikit-learn ──────────────────────────────────────
@@ -57,8 +59,11 @@ def detect_anomalies(
             "method": "isolation_forest" or "zscore",
         }
     """
-    if numeric_cols is None:
-        numeric_cols = df.select_dtypes(include=["number"]).columns.tolist()
+    if not numeric_cols:
+        # Skip row IDs / constant columns: they carry no signal
+        numeric_cols = numeric_feature_columns(df)
+    else:
+        numeric_cols = [c for c in numeric_cols if c in df.columns and pd.api.types.is_numeric_dtype(df[c])]
 
     if not numeric_cols:
         return {

@@ -17,6 +17,7 @@ ENHANCEMENT: auto_clean_dataframe() now runs on every upload.
 import pandas as pd
 import re
 import logging
+import warnings
 from typing import Dict, Any
 
 logger = logging.getLogger(__name__)
@@ -75,9 +76,15 @@ def auto_clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     for col in df.select_dtypes(include=["object"]).columns:
         sample = df[col].dropna().head(30)
         try:
-            parsed = pd.to_datetime(sample, errors="coerce")
-            if parsed.notna().sum() / max(len(sample), 1) > 0.8:
-                df[col] = pd.to_datetime(df[col], errors="coerce")
+            # Probing free text makes pandas warn "could not infer format" for
+            # every non-date column; that is expected here, so keep logs clean.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                parsed = pd.to_datetime(sample, errors="coerce")
+                is_date = parsed.notna().sum() / max(len(sample), 1) > 0.8
+                if is_date:
+                    df[col] = pd.to_datetime(df[col], errors="coerce")
+            if is_date:
                 logger.info("DataCleaner: Parsed '%s' as datetime", col)
         except Exception:
             pass
@@ -101,6 +108,34 @@ def validate_file_format(filename: str) -> bool:
     return any(filename.lower().endswith(ext) for ext in allowed)
 
 
+def _read_csv_any_encoding(source) -> pd.DataFrame:
+    """
+    Read a CSV, falling back from UTF-8 to common legacy encodings.
+    Real-world exports (Excel on Windows) are frequently cp1252/latin-1,
+    which makes a plain read_csv() fail with UnicodeDecodeError.
+    """
+    last_error: Exception | None = None
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            if hasattr(source, "seek"):
+                source.seek(0)
+            df = pd.read_csv(source, encoding=encoding)
+            # Semicolon / tab separated exports load as a single column
+            if df.shape[1] == 1:
+                header = str(df.columns[0])
+                for sep in (";", "\t", "|"):
+                    if sep in header:
+                        if hasattr(source, "seek"):
+                            source.seek(0)
+                        df = pd.read_csv(source, encoding=encoding, sep=sep)
+                        break
+            return df
+        except UnicodeDecodeError as e:
+            last_error = e
+            continue
+    raise ValueError(f"Could not decode CSV file: {last_error}")
+
+
 def load_dataframe(filepath: str, apply_cleaning: bool = True) -> pd.DataFrame:
     """
     Load a CSV or Excel file into a Pandas DataFrame.
@@ -111,9 +146,10 @@ def load_dataframe(filepath: str, apply_cleaning: bool = True) -> pd.DataFrame:
         filepath:       Path to the file
         apply_cleaning: If True, runs auto_clean_dataframe() after loading
     """
-    if filepath.endswith(".csv"):
-        df = pd.read_csv(filepath)
-    elif filepath.endswith((".xlsx", ".xls")):
+    lower = filepath.lower()
+    if lower.endswith(".csv"):
+        df = _read_csv_any_encoding(filepath)
+    elif lower.endswith((".xlsx", ".xls")):
         df = pd.read_excel(filepath)
     else:
         raise ValueError(f"Unsupported file format: {filepath}")
@@ -121,6 +157,30 @@ def load_dataframe(filepath: str, apply_cleaning: bool = True) -> pd.DataFrame:
     if apply_cleaning:
         df = auto_clean_dataframe(df)
 
+    return df
+
+
+def load_dataframe_from_bytes(data: bytes, filename: str, apply_cleaning: bool = True) -> pd.DataFrame:
+    """
+    Load a dataset from raw bytes (as stored in the database).
+    The filename is only used to pick the parser.
+    """
+    import io
+
+    lower = filename.lower()
+    buffer = io.BytesIO(data)
+    if lower.endswith(".csv"):
+        df = _read_csv_any_encoding(buffer)
+    elif lower.endswith((".xlsx", ".xls")):
+        df = pd.read_excel(buffer)
+    else:
+        raise ValueError(f"Unsupported file format: {filename}")
+
+    if df.shape[1] == 0 or df.shape[0] == 0:
+        raise ValueError("The file contains no data rows.")
+
+    if apply_cleaning:
+        df = auto_clean_dataframe(df)
     return df
 
 

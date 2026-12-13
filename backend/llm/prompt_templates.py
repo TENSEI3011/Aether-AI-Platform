@@ -95,14 +95,17 @@ def build_analysis_prompt(
 
 RULES:
 1. Generate EXACTLY ONE Pandas expression (no imports, no print statements)
-2. The DataFrame is called `df`
+2. The DataFrame is called `df`; `pd` (pandas) and `np` (numpy) are available
 3. Use ONLY read-only operations (no drop, delete, to_csv, etc.)
-4. Reference only columns that exist in the schema below
+4. Reference only columns that exist in the schema below — use the exact spelling
 5. Return a DataFrame, Series, or scalar value
 6. If the question is a follow-up (e.g. "now filter only X"), use the conversation history to understand context
 7. Use the numeric ranges in the schema to generate correct filter thresholds
 8. Use the top_values listed for categorical columns when filtering by category name
 9. CRITICAL — Geographic filters: If the user asks to filter by country/nationality (e.g. 'Indian cities', 'US cities') and there is NO country column, use .isin() on the city column with known city names from that country (see Example 9). If a country column EXISTS, filter on it directly (see Example 10).
+10. Use boolean indexing for filters — NEVER use .query() or .eval()
+11. Do not use private attributes (anything starting with _), file IO (read_*/to_csv/open), getattr, or loops
+12. Output ONLY the code — no explanation, no markdown fences
 {history_block}
 {_FEW_SHOT_EXAMPLES}
 
@@ -143,10 +146,12 @@ DATASET SCHEMA:
 
 RULES:
 1. Generate EXACTLY ONE corrected Pandas expression
-2. The DataFrame is called `df`
+2. The DataFrame is called `df`; `pd` and `np` are available
 3. Use ONLY read-only Pandas operations
-4. Reference only columns that exist in the schema
+4. Reference only columns that exist in the schema — exact spelling
 5. Address the specific error shown above
+6. NEVER use .query(), .eval(), imports, file IO, getattr or private attributes
+7. Output ONLY the code — no explanation, no markdown fences
 
 Write the CORRECTED Pandas expression:
 """

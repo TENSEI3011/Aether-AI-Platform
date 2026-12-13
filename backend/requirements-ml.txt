@@ -1,0 +1,21 @@
+# ============================================================
+# Optional ML extras — install for the full local experience
+#   pip install -r requirements.txt -r requirements-ml.txt
+# ============================================================
+# Each package below is optional; the app detects it at runtime
+# and falls back gracefully when it is missing.
+
+# Semantic Column Matching — text embeddings + cosine similarity
+# Model: all-MiniLM-L6-v2 (~80MB, runs locally)
+sentence-transformers>=2.7.0
+
+# Whisper STT — Transformer encoder-decoder speech recognition
+# Also needs ffmpeg on the system:
+#   Windows: winget install ffmpeg   |   Linux: sudo apt install ffmpeg
+openai-whisper>=20231117
+
+# Audio format conversion for the Google STT fallback
+pydub>=0.25.1
+
+# Time-series forecasting with seasonality (needs build tools)
+# prophet>=1.1.5

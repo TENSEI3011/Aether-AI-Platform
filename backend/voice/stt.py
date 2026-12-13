@@ -11,8 +11,9 @@ PRIMARY:  OpenAI Whisper (local DL model, no API key needed)
             - Domain-specific vocabulary
           Models: tiny (39MB), base (74MB), small (244MB)
 
-FALLBACK: Google SpeechRecognition (if Whisper not installed)
-FALLBACK2: Error with install instructions
+FALLBACK:  Gemini audio understanding (when Whisper isn't installed,
+           e.g. on a small hosted instance; needs GEMINI_API_KEY)
+FALLBACK2: Google SpeechRecognition (if installed)
 
 Install Whisper: pip install openai-whisper
 ============================================================
@@ -53,12 +54,20 @@ def transcribe_audio(audio_filepath: str) -> Dict[str, Any]:
     if result.get("transcript"):
         return result
 
-    # ── Fallback: Google SpeechRecognition ───────────────
     if "not_installed" not in result.get("error", ""):
         # Whisper was installed but failed for another reason — don't fallback
         return result
 
-    return _transcribe_google(audio_filepath)
+    # ── Fallback 1: Gemini (lightweight hosted deployments) ──
+    gemini_result = _transcribe_gemini(audio_filepath)
+    if gemini_result.get("transcript"):
+        return gemini_result
+
+    # ── Fallback 2: Google SpeechRecognition ─────────────
+    google_result = _transcribe_google(audio_filepath)
+    if google_result.get("transcript") or "No STT library" not in google_result.get("error", ""):
+        return google_result
+    return gemini_result if gemini_result.get("error") else google_result
 
 
 # ─────────────────────────────────────────────────────────
@@ -67,7 +76,11 @@ def transcribe_audio(audio_filepath: str) -> Dict[str, Any]:
 
 # Singleton: load Whisper model once and reuse
 _whisper_model = None
-_whisper_model_size = "base"  # Options: tiny, base, small, medium, large
+try:
+    from core.config import settings as _settings
+    _whisper_model_size = _settings.WHISPER_MODEL  # tiny, base, small, medium, large
+except Exception:  # pragma: no cover — config unavailable in isolated use
+    _whisper_model_size = "base"
 
 
 def _get_whisper_model():
@@ -140,7 +153,46 @@ def _transcribe_whisper(audio_filepath: str) -> Dict[str, Any]:
 
 
 # ─────────────────────────────────────────────────────────
-# Google SpeechRecognition (Fallback)
+# Gemini audio transcription (Fallback 1)
+# ─────────────────────────────────────────────────────────
+
+_AUDIO_MIME = {
+    ".ogg": "audio/ogg", ".oga": "audio/ogg", ".wav": "audio/wav", ".mp3": "audio/mp3",
+    ".flac": "audio/flac", ".aac": "audio/aac", ".m4a": "audio/mp4", ".mp4": "audio/mp4",
+    ".webm": "audio/webm", ".aiff": "audio/aiff",
+}
+
+
+def _transcribe_gemini(audio_filepath: str) -> Dict[str, Any]:
+    """Send the recording to Gemini and ask for a verbatim transcript."""
+    try:
+        from llm.llm_engine import llm_engine, genai_types
+    except ImportError:
+        return {"transcript": "", "confidence": 0.0, "language": "en", "model": "gemini",
+                "error": "Gemini SDK not installed"}
+
+    if not llm_engine.use_gemini:
+        return {"transcript": "", "confidence": 0.0, "language": "en", "model": "gemini",
+                "error": "Voice transcription needs Whisper or a GEMINI_API_KEY"}
+
+    ext = os.path.splitext(audio_filepath)[1].lower()
+    with open(audio_filepath, "rb") as fh:
+        audio_bytes = fh.read()
+    contents = [
+        genai_types.Part.from_bytes(data=audio_bytes, mime_type=_AUDIO_MIME.get(ext, "audio/ogg")),
+        "Transcribe this short spoken question about a dataset exactly as spoken. "
+        "Return only the transcript text, with no quotes or commentary.",
+    ]
+    text = llm_engine.generate_text(contents, temperature=0.0, max_output_tokens=512)
+    if not text:
+        return {"transcript": "", "confidence": 0.0, "language": "en", "model": "gemini",
+                "error": "Transcription service unavailable. Please type your question."}
+    return {"transcript": text.strip().strip('"'), "confidence": 0.9, "language": "en",
+            "model": llm_engine.last_model_used or "gemini"}
+
+
+# ─────────────────────────────────────────────────────────
+# Google SpeechRecognition (Fallback 2)
 # ─────────────────────────────────────────────────────────
 
 def _transcribe_google(audio_filepath: str) -> Dict[str, Any]:

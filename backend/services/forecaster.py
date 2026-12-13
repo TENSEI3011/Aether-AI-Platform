@@ -14,12 +14,16 @@ Falls back to a simple linear trend if Prophet is unavailable.
 """
 
 from __future__ import annotations
+import warnings
 import pandas as pd
 import numpy as np
 from typing import Dict, Any, List, Optional
 
+from services.feature_utils import is_id_like
+
 # ── Try Prophet ───────────────────────────────────────────
 try:
+    # pyrefly: ignore [missing-import]
     from prophet import Prophet
     import logging
     logging.getLogger("prophet").setLevel(logging.WARNING)  # suppress verbose logs
@@ -38,15 +42,39 @@ if not _PROPHET_AVAILABLE:
 # Public API
 # ─────────────────────────────────────────────────────────
 
+# Columns whose values add up over time (forecast the period total);
+# everything else (temperature, AQI, price, rating) is averaged per period.
+# Ordered by preference: when auto-detecting the value column, money-like
+# measures win over counts (revenue is a better default than units).
+_ADDITIVE_HINTS = (
+    "revenue", "sales", "amount", "total", "profit", "spend", "cost",
+    "orders", "bookings", "visits", "clicks", "volume",
+    "units", "quantity", "qty", "count",
+)
+# pandas offset aliases for each user-facing frequency
+_FREQ_ALIASES = {"D": "D", "W": "W", "M": "MS"}
+
+
+def _choose_aggregation(value_col: str, agg: str) -> str:
+    if agg in ("sum", "mean"):
+        return agg
+    name = value_col.lower()
+    return "sum" if any(h in name for h in _ADDITIVE_HINTS) else "mean"
+
+
 def forecast_series(
     df: pd.DataFrame,
     date_col: str,
     value_col: str,
     periods: int = 30,
     freq: str = "D",
+    agg: str = "auto",
 ) -> Dict[str, Any]:
     """
     Generate a time-series forecast for the given date and value columns.
+
+    Rows are first aggregated to one value per period (transactional data
+    often has many rows per day), so the model always sees a proper series.
 
     Parameters:
         df:        Input DataFrame
@@ -54,32 +82,54 @@ def forecast_series(
         value_col: Name of the numeric column to forecast
         periods:   Number of future time steps to predict
         freq:      Frequency: 'D'=daily, 'W'=weekly, 'M'=monthly
+        agg:       'sum' | 'mean' | 'auto' (sum for additive measures)
 
     Returns:
         {
-            "historical": list of {ds, y} (original data),
+            "historical": list of {ds, y} (one point per period),
             "forecast":   list of {ds, yhat, yhat_lower, yhat_upper},
             "trend": "up" | "down" | "flat",
             "method": "prophet" | "linear_trend",
+            "aggregation": "sum" | "mean",
         }
     """
+    freq = freq if freq in _FREQ_ALIASES else "D"
+    periods = max(1, min(int(periods), 365))
+    how = _choose_aggregation(value_col, agg)
+
     # ── Prepare data ──────────────────────────────────────
     try:
-        df_copy = df[[date_col, value_col]].dropna().copy()
+        if date_col not in df.columns or value_col not in df.columns:
+            return _error_response(f"Column not found: {date_col!r} or {value_col!r}")
+        df_copy = df[[date_col, value_col]].copy()
         df_copy[date_col] = pd.to_datetime(df_copy[date_col], errors="coerce")
+        df_copy[value_col] = pd.to_numeric(df_copy[value_col], errors="coerce")
         df_copy = df_copy.dropna()
         df_copy = df_copy.rename(columns={date_col: "ds", value_col: "y"})
+
+        # One value per period; empty periods become NaN (min_count=1) and are dropped
+        resampled = df_copy.set_index("ds")["y"].resample(_FREQ_ALIASES[freq])
+        series = resampled.sum(min_count=1) if how == "sum" else resampled.mean()
+        df_copy = series.dropna().reset_index()
+        df_copy.columns = ["ds", "y"]
         df_copy = df_copy.sort_values("ds").reset_index(drop=True)
     except Exception as e:
         return _error_response(f"Data preparation failed: {e}")
 
     if len(df_copy) < 5:
-        return _error_response("Need at least 5 data points for forecasting.")
+        return _error_response(
+            "Need at least 5 time periods for forecasting "
+            f"(found {len(df_copy)} at '{freq}' frequency — try a finer frequency)."
+        )
 
     # ── Run forecasting ───────────────────────────────────
     if _PROPHET_AVAILABLE:
-        return _prophet_forecast(df_copy, periods, freq)
-    return _linear_trend_forecast(df_copy, periods, freq)
+        result = _prophet_forecast(df_copy, periods, freq)
+    else:
+        result = _linear_trend_forecast(df_copy, periods, freq)
+    if "error" not in result:
+        result["aggregation"] = how
+    return result
 
 
 def detect_datetime_and_numeric(df: pd.DataFrame) -> Optional[Dict[str, str]]:
@@ -98,16 +148,28 @@ def detect_datetime_and_numeric(df: pd.DataFrame) -> Optional[Dict[str, str]]:
         else:
             try:
                 sample = df[col].dropna().head(20)
-                parsed = pd.to_datetime(sample, errors="coerce")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    parsed = pd.to_datetime(sample, errors="coerce")
                 # Only classify as datetime if >50% of values parse successfully
                 if parsed.notna().sum() / max(len(sample), 1) > 0.5:
                     datetime_cols.append(col)
             except Exception:
                 pass
 
-    if datetime_cols and numeric_cols:
-        return {"date_col": datetime_cols[0], "value_col": numeric_cols[0]}
-    return None
+    candidates = [c for c in numeric_cols if not is_id_like(df, c)] or numeric_cols
+    if not (datetime_cols and candidates):
+        return None
+
+    def _rank(col: str) -> int:
+        name = str(col).lower()
+        for i, hint in enumerate(_ADDITIVE_HINTS):
+            if hint in name:
+                return i
+        return len(_ADDITIVE_HINTS)
+
+    # Stable sort keeps the dataset's column order among equally ranked columns
+    return {"date_col": datetime_cols[0], "value_col": sorted(candidates, key=_rank)[0]}
 
 
 # ─────────────────────────────────────────────────────────
@@ -129,7 +191,7 @@ def _prophet_forecast(
         )
         model.fit(df)
 
-        future = model.make_future_dataframe(periods=periods, freq=freq)
+        future = model.make_future_dataframe(periods=periods, freq=_FREQ_ALIASES.get(freq, "D"))
         forecast = model.predict(future)
 
         # ── Historical portion ────────────────────────────
@@ -181,7 +243,14 @@ def _linear_trend_forecast(
     volatile datasets.
     """
     try:
-        x = np.arange(len(df), dtype=float)
+        # x = period number since the first observation (gaps keep their spacing)
+        alias = _FREQ_ALIASES.get(freq, "D")
+        full_range = pd.date_range(df["ds"].min(), df["ds"].max(), freq=alias)
+        position = {ts: i for i, ts in enumerate(full_range)}
+        x = np.array([position.get(ts, np.nan) for ts in df["ds"]], dtype=float)
+        if np.isnan(x).any():  # irregular timestamps → fall back to day offsets
+            step_days = {"D": 1.0, "W": 7.0, "M": 30.44}[freq if freq in ("D", "W", "M") else "D"]
+            x = ((df["ds"] - df["ds"].min()).dt.total_seconds() / 86400.0 / step_days).to_numpy()
         y = df["y"].values.astype(float)
         coeffs = np.polyfit(x, y, 1)  # slope + intercept
         slope, intercept = coeffs
@@ -199,17 +268,17 @@ def _linear_trend_forecast(
         ]
 
         last_ds = df["ds"].max()
-        freq_map = {"D": "1D", "W": "7D", "M": "30D"}
-        delta = pd.Timedelta(freq_map.get(freq, "1D"))
+        future_dates = pd.date_range(last_ds, periods=periods + 1, freq=alias)[1:]
+        last_x = float(np.nanmax(x))
 
         forecast_data = []
-        for i in range(1, periods + 1):
-            future_x = float(len(df) + i - 1)
+        for i, future_ds in enumerate(future_dates, start=1):
+            future_x = last_x + i
             yhat = float(slope * future_x + intercept)
             # Widen interval slightly as we go further into the future
             future_margin = margin * (1 + i / (periods * 2))
             forecast_data.append({
-                "ds":         str((last_ds + delta * i).date()),
+                "ds":         str(future_ds.date()),
                 "yhat":       round(yhat, 4),
                 "yhat_lower": round(yhat - future_margin, 4),
                 "yhat_upper": round(yhat + future_margin, 4),
