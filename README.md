@@ -5,7 +5,7 @@ Upload a CSV or Excel file and ask questions by typing or speaking, for example 
 **Live demo:** _add your Render URL here after deploying (see [DEPLOYMENT.md](DEPLOYMENT.md))_. Click **"Try the live demo"**. No sign-up is needed: it opens a guest account with a sample retail dataset already loaded.
 
 [![CI](https://github.com/TENSEI3011/Aether-AI-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/TENSEI3011/Aether-AI-Platform/actions/workflows/ci.yml)
-![Tests](https://img.shields.io/badge/tests-455%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-468%20passing-brightgreen)
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![React](https://img.shields.io/badge/react-19-61dafb)
 
@@ -122,7 +122,7 @@ cd backend
 python -m pytest -q
 ```
 
-455 tests cover:
+468 tests cover:
 
 - the data pipeline: encodings, delimiters, profiling and schema extraction;
 - the ML services;
