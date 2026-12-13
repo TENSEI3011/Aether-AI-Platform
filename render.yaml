@@ -1,0 +1,38 @@
+# ============================================================
+# Render Blueprint — Aether AI
+# ============================================================
+# Render dashboard → New → Blueprint → pick this repo.
+# You will be prompted for the two `sync: false` secrets:
+#   DATABASE_URL    Neon connection string (postgresql://...)
+#   GEMINI_API_KEY  https://aistudio.google.com/apikey
+# See DEPLOYMENT.md for the full walkthrough.
+# ============================================================
+
+services:
+  - type: web
+    name: aether-ai
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: SECRET_KEY
+        generateValue: true          # random, stable across deploys
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: MAX_FILE_SIZE_MB
+        value: "10"                  # keep uploads small on a 512 MB instance
+      - key: BCRYPT_ROUNDS
+        value: "10"                  # 0.1 CPU: keep login under ~1 s
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "720"
+      - key: LOG_LEVEL
+        value: INFO

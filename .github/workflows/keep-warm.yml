@@ -1,0 +1,24 @@
+# Render's free tier sleeps after 15 minutes without traffic, and the
+# first visit after that takes ~30-60 s. This pings the health endpoint
+# during daytime hours (IST) so recruiters opening the link get a fast
+# response. Set the repository variable APP_URL (Settings → Secrets and
+# variables → Actions → Variables), e.g. https://aether-ai.onrender.com
+# Without APP_URL the job does nothing.
+
+name: Keep warm
+
+on:
+  schedule:
+    - cron: "*/14 2-17 * * *"   # every 14 min, 07:30–23:30 IST
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    if: ${{ vars.APP_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping health endpoint
+        run: curl -fsS --max-time 90 --retry 2 "${{ vars.APP_URL }}/api/health"
