@@ -48,6 +48,13 @@ desktop.ini
 # Docker
 docker-compose.override.yml
 
-# PDF/Word docs (large binary files - optional, remove if you want them)
+# Office / binary documents — keep personal docs out of the repo
 *.pdf
 *.docx
+*.pptx
+~$*
+
+# Test artefacts
+.pytest_cache/
+.coverage
+htmlcov/
