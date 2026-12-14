@@ -9,6 +9,8 @@ Upload a CSV or Excel file and ask questions by typing or speaking, for example 
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![React](https://img.shields.io/badge/react-19-61dafb)
 
+[![Ask AI on the live demo: "Show the monthly revenue trend" answered with the generated pandas code, a line chart and AI-written insights](docs/screenshots/ask-ai.png)](https://aether-frontend-f0tf.onrender.com)
+
 ---
 
 ## Features
@@ -24,6 +26,18 @@ Upload a CSV or Excel file and ask questions by typing or speaking, for example 
 | **Dashboard** | Pin any answer to a personal dashboard. |
 | **One-click demo** | Guest accounts with sample datasets, removed automatically after 24 h. |
 | **Resilient AI layer** | Fails over across two providers (Groq, then Gemini) and several models each, tracks per-model quotas, honours `retry-after` on HTTP 429, stops using a provider whose key is rejected, and caches responses. If every model is unavailable, a rule-based engine still answers common questions. |
+
+## Screenshots
+
+All screenshots come from the [live demo](https://aether-frontend-f0tf.onrender.com), using a guest account and the sample retail dataset.
+
+| **Dashboard**: pinned answers, each with its chart and insights | **Forecasting**: weekly revenue projected 12 weeks ahead |
+|:---:|:---:|
+| <img src="docs/screenshots/dashboard.png" alt="Dashboard with usage stats and pinned answers: a monthly revenue line chart and a top-5 products pie chart" width="100%"> | <img src="docs/screenshots/forecast.png" alt="Time-series forecast of weekly revenue with the forecast continuing past the last actual week" width="100%"> |
+| **Anomaly detection**: Isolation Forest flags unusual rows | **Clustering**: K-Means chooses *k* with the elbow method |
+| <img src="docs/screenshots/anomalies.png" alt="Anomaly detection results: 161 of 3,212 rows flagged, with column statistics and the flagged rows" width="100%"> | <img src="docs/screenshots/clustering.png" alt="K-Means clustering results: optimal k of 5, cluster sizes and the elbow curve" width="100%"> |
+| **Sign-in**: one click opens a guest demo | **Mobile**: the same answers on a phone |
+| <img src="docs/screenshots/login.png" alt="Sign-in page with the Try the live demo button" width="100%"> | <img src="docs/screenshots/mobile.png" alt="Ask AI answer on a phone-sized screen: a revenue-by-region pie chart" width="260"> |
 
 ## Architecture
 
@@ -155,6 +169,7 @@ backend/
 frontend/
   src/pages/      Datasets, Ask AI, Dashboard, History, Anomalies, Clusters, Forecast
   src/context/    auth, selected-dataset and dashboard state
+docs/screenshots/ README screenshots (taken from the live demo)
 Dockerfile        multi-stage build (React → FastAPI static)
 render.yaml       Render Blueprint
 ```
