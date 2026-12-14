@@ -2,40 +2,48 @@
 ============================================================
 Insight Generator — AI-powered textual insights
 ============================================================
-PRIMARY:  Google Gemini generates natural language insights
+PRIMARY:  The configured AI provider (Groq or Gemini) writes
+          natural-language insights
 FALLBACK: Statistical analysis (max/min/trend highlights)
-
-Upgraded to use Gemini when GEMINI_API_KEY is available.
 ============================================================
 """
 
 import logging
 import numpy as np
 import pandas as pd
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 logger = logging.getLogger(__name__)
 
 from core.config import settings
+from services.feature_utils import is_id_like
+
+# Rows of the result shown to the model (keeps the prompt small on free tiers)
+_PROMPT_ROWS = 12
+_PROMPT_COLUMNS = 8
 
 
 def generate_insights(
     data: List[Dict],
     columns: List[str],
     natural_query: str = "",
+    total_rows: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Analyse the query result and produce textual insights.
 
-    Uses Gemini AI when GEMINI_API_KEY is set.
-    Falls back to statistical analysis otherwise.
+    Uses the AI model when GROQ_API_KEY or GEMINI_API_KEY is set.
+    Falls back to statistical analysis otherwise. A single-value
+    answer never needs the model: "The answer is X." says it all.
+
+    total_rows: size of the full result when `data` is truncated.
 
     Returns:
         {
             "summary": str,
             "highlights": list of str,
             "row_count": int,
-            "engine": str   ("gemini" or "statistical")
+            "engine": str   ("groq", "gemini" or "statistical")
         }
     """
     if not data or not columns:
@@ -50,21 +58,22 @@ def generate_insights(
     from llm.llm_engine import llm_engine
 
     # ── Also build the statistical highlights (always computed) ──
-    statistical = _statistical_insights(data, columns)
+    statistical = _statistical_insights(data, columns, total_rows)
+    single_value = len(data) == 1 and len(columns) == 1
 
-    if llm_engine.use_gemini and settings.AI_INSIGHTS_ENABLED:
+    if llm_engine.ai_enabled and settings.AI_INSIGHTS_ENABLED and not single_value:
         try:
-            prompt = _build_insight_prompt(natural_query, data, columns)
-            ai_summary = llm_engine.generate_text(prompt, temperature=0.3, max_output_tokens=1024)
+            prompt = _build_insight_prompt(natural_query, data, columns, total_rows)
+            ai_summary = llm_engine.generate_text(prompt, temperature=0.3, max_output_tokens=600, light=True)
             if ai_summary:
                 return {
                     "summary": ai_summary,
                     "highlights": statistical["highlights"],  # keep stats too
-                    "row_count": len(data),
-                    "engine": "gemini",
+                    "row_count": statistical["row_count"],
+                    "engine": llm_engine.last_provider or "ai",
                 }
         except Exception as e:
-            logger.warning("InsightGenerator: Gemini error: %s — using statistical fallback", e)
+            logger.warning("InsightGenerator: AI error: %s — using statistical fallback", e)
 
     # ── Statistical fallback ──────────────────────────────
     return {**statistical, "engine": "statistical"}
@@ -74,51 +83,63 @@ def generate_insights(
 # Helpers
 # ─────────────────────────────────────────────────────────
 
-def _build_insight_prompt(natural_query: str, data: List[Dict], columns: List[str]) -> str:
-    """Build a concise Gemini prompt using column statistics (not raw rows).
+def _build_insight_prompt(natural_query: str, data: List[Dict], columns: List[str],
+                          total_rows: Optional[int] = None) -> str:
+    """Build a compact prompt with the result's first rows plus column statistics.
 
-    Using aggregated stats instead of raw rows gives Gemini richer signal
-    in fewer tokens: the model can cite real numbers without wading through
-    potentially noisy individual records.
+    The rows let the model name the actual leaders and periods ("East",
+    "2024-03"); the statistics cover results too long to show in full.
     """
     df = pd.DataFrame(data)
+    cols = [c for c in columns if c in df.columns]
+    total = max(int(total_rows or 0), len(df))
+
+    shown = df[cols[:_PROMPT_COLUMNS]].head(_PROMPT_ROWS)
+    table = shown.round(2).to_csv(index=False).strip()
+    if len(df) > _PROMPT_ROWS or len(cols) > _PROMPT_COLUMNS:
+        table += f"\n(first {len(shown)} of {total} rows, {min(len(cols), _PROMPT_COLUMNS)} of {len(cols)} columns)"
+
     stats_lines = []
+    if len(df) > _PROMPT_ROWS:
+        for col in cols:
+            series = df[col].dropna()
+            if series.empty:
+                continue
+            if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+                if is_id_like(df, col):
+                    continue
+                stats_lines.append(f"  {col}: min={series.min():.2f}, max={series.max():.2f}, mean={series.mean():.2f}")
+            elif len(stats_lines) < 10:
+                top = series.astype(str).value_counts().head(3)
+                stats_lines.append(f"  {col}: most common " + ", ".join(f"'{v}' ({c}x)" for v, c in top.items()))
+    stats_block = (f"\nColumn statistics ({len(df)} rows):\n" + "\n".join(stats_lines)) if stats_lines else ""
 
-    for col in columns:
-        if col not in df.columns:
-            continue
-        series = df[col].dropna()
-        if series.empty:
-            continue
-        if pd.api.types.is_numeric_dtype(series):
-            stats_lines.append(
-                f"  {col} (numeric): min={series.min():.2f}, max={series.max():.2f}, "
-                f"mean={series.mean():.2f}, std={series.std():.2f}"
-            )
-        else:
-            top = series.value_counts().head(3)
-            top_str = ", ".join(f"'{v}' ({c}x)" for v, c in top.items())
-            stats_lines.append(f"  {col} (categorical): top values — {top_str}")
-
-    stats_block = "\n".join(stats_lines) if stats_lines else "(no stats available)"
+    if len(df) == 1:
+        # Nothing to compare against: one sentence that states the answer
+        task = ('Write ONE bullet starting with "• " (under 30 words) that answers the question '
+                "in a full sentence, naming the item and number. Do not compare it with items "
+                "that are not shown.")
+    else:
+        task = (
+            'Write EXACTLY 3 bullet points, each starting with "• " and under 35 words:\n'
+            "• the direct answer to the question, naming the specific item(s) and number(s)\n"
+            "• a comparison, ranking or trend supported by the numbers above\n"
+            "• what this suggests, only as far as the data supports it"
+        )
 
     return f"""You are a concise data analyst. A user asked: "{natural_query or 'Analyse this data'}"
 
-The query result has {len(data)} rows and {len(columns)} columns.
-Column statistics (use these exact numbers in your response):
+This result answers that question. It may be filtered, grouped, ranked or limited
+(for example top N), so do not describe it as the whole dataset, and do not say a
+category is the only one just because the result has one row.
+
+Result ({total} rows):
+{table}
 {stats_block}
 
-Write EXACTLY 3 bullet points (each starting with •). Each bullet must:
-  1. Cite at least one specific number from the statistics above
-  2. Be under 35 words
-  3. Be directly relevant to the user's question
+{task}
 
-Format:
-• [Key finding with a specific number]
-• [Trend or comparison with a specific number]
-• [Actionable insight or recommendation]
-
-Do not include any other text before or after the 3 bullets."""
+Use only numbers shown above. No text before or after the bullets."""
 
 
 def _fmt(value: Any) -> str:
@@ -175,9 +196,10 @@ def _trend_phrase(series: pd.Series) -> str:
     return ""
 
 
-def _statistical_insights(data: List[Dict], columns: List[str]) -> Dict[str, Any]:
+def _statistical_insights(data: List[Dict], columns: List[str],
+                          total_rows: Optional[int] = None) -> Dict[str, Any]:
     """
-    Rule-based insights used when Gemini is unavailable (and as extra highlights).
+    Rule-based insights used when the AI model is unavailable (and as extra highlights).
     Recognises three result shapes:
       * grouped    one label per row + numbers  -> leader, laggard, spread
       * time series date-like labels + numbers  -> growth and peak
@@ -185,8 +207,11 @@ def _statistical_insights(data: List[Dict], columns: List[str]) -> Dict[str, Any
     """
     df = pd.DataFrame(data)
     row_count = len(df)
+    total = max(int(total_rows or 0), row_count)
     highlights: List[str] = []
-    summary = f"The result contains {row_count} row(s) and {len(columns)} column(s)."
+    summary = f"The result contains {total} row(s) and {len(columns)} column(s)."
+    if total > row_count:
+        summary += f" The figures below cover the first {row_count}."
 
     numeric_cols = [c for c in df.select_dtypes(include=["number"]).columns
                     if not pd.api.types.is_bool_dtype(df[c])]
@@ -200,6 +225,18 @@ def _statistical_insights(data: List[Dict], columns: List[str]) -> Dict[str, Any
             "highlights": [f"'{numeric_cols[0]}' = {_fmt(value)}"],
             "row_count": 1,
         }
+
+    # ── One row: report its values ("Online: 'revenue' = 997") ──
+    if row_count == 1:
+        row = df.iloc[0]
+        names = [str(row[c]) for c in label_cols[:2]]
+        values = [f"'{c}' = {_fmt(row[c])}" for c in numeric_cols[:4]]
+        if names and values:
+            summary = f"{', '.join(names)}: {', '.join(values)}."
+        elif values:
+            summary = f"{', '.join(values)}."
+        highlights = values or [f"'{c}' = {row[c]}" for c in label_cols[:4]]
+        return {"summary": summary, "highlights": highlights, "row_count": total}
 
     label = label_cols[0] if len(label_cols) == 1 else None
     is_grouped = bool(label and numeric_cols and row_count >= 2 and df[label].is_unique)
@@ -254,6 +291,7 @@ def _statistical_insights(data: List[Dict], columns: List[str]) -> Dict[str, Any
 
     else:
         # ── Rows: per-column ranges, trends and dominant categories ──
+        numeric_cols = [c for c in numeric_cols if not is_id_like(df, c)] or numeric_cols
         for col in numeric_cols[:4]:
             series = df[col].dropna()
             if series.empty:
@@ -275,5 +313,5 @@ def _statistical_insights(data: List[Dict], columns: List[str]) -> Dict[str, Any
     return {
         "summary": summary,
         "highlights": highlights,
-        "row_count": row_count,
+        "row_count": total,
     }

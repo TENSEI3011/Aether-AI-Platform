@@ -47,6 +47,22 @@ class Settings(BaseSettings):
     # ── LLM ────────────────────────────────────────────────
     LLM_MODEL_PATH: str = "microsoft/Phi-3-mini-4k-instruct"
     LLM_DEVICE: str = "cpu"
+    # Providers tried in this order; any without an API key are skipped.
+    LLM_PROVIDER_ORDER: str = "groq,gemini"
+
+    # Groq (free key: https://console.groq.com/keys)
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
+    GROQ_FALLBACK_MODELS: str = "openai/gpt-oss-20b"
+    # Daily request budget per Groq model (the free plan allows ~1,000).
+    GROQ_DAILY_LIMIT: int = 900
+    # Model for written insights. Groq rate limits are per model, so keeping
+    # insights off GROQ_MODEL leaves its token budget for code generation.
+    GROQ_INSIGHT_MODEL: str = "openai/gpt-oss-20b"
+    # Hosted Whisper used for voice input when local Whisper isn't installed.
+    GROQ_STT_MODEL: str = "whisper-large-v3-turbo"
+
+    # Google Gemini (free key: https://aistudio.google.com/apikey)
     GEMINI_API_KEY: str = ""
     # Primary model. Flash-Lite has the most generous free-tier quota.
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
@@ -110,15 +126,36 @@ class Settings(BaseSettings):
             url = "postgresql+psycopg://" + url[len("postgresql+psycopg2://"):]
         return url
 
-    @property
-    def gemini_models(self) -> List[str]:
+    @staticmethod
+    def _model_list(primary: str, fallbacks: str) -> List[str]:
         """Primary model followed by de-duplicated fallbacks."""
         models: List[str] = []
-        for name in [self.GEMINI_MODEL, *self.GEMINI_FALLBACK_MODELS.split(",")]:
+        for name in [primary, *fallbacks.split(",")]:
             name = name.strip()
             if name and name not in models:
                 models.append(name)
         return models
+
+    @property
+    def gemini_models(self) -> List[str]:
+        return self._model_list(self.GEMINI_MODEL, self.GEMINI_FALLBACK_MODELS)
+
+    @property
+    def groq_models(self) -> List[str]:
+        return self._model_list(self.GROQ_MODEL, self.GROQ_FALLBACK_MODELS)
+
+    def models_for(self, provider: str) -> List[str]:
+        return {"groq": self.groq_models, "gemini": self.gemini_models}.get(provider, [])
+
+    @property
+    def provider_order(self) -> List[str]:
+        """Known providers from LLM_PROVIDER_ORDER, de-duplicated (default: groq, gemini)."""
+        order: List[str] = []
+        for name in self.LLM_PROVIDER_ORDER.lower().split(","):
+            name = name.strip()
+            if name in ("groq", "gemini") and name not in order:
+                order.append(name)
+        return order or ["groq", "gemini"]
 
     @property
     def cors_origins(self) -> List[str]:

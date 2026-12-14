@@ -1,11 +1,11 @@
 # Aether AI — Ask your data questions in plain English
 
-Upload a CSV or Excel file and ask questions by typing or speaking, for example *"total revenue by region"*, *"top 5 products by profit"* or *"which cities have AQI above 200?"*. Aether AI turns the question into pandas code with Google Gemini, checks the code against a strict allowlist, runs it in a sandbox, and returns a chart, a table and plain-English insights. Built-in ML tools add anomaly detection, clustering and time-series forecasting.
+Upload a CSV or Excel file and ask questions by typing or speaking, for example *"total revenue by region"*, *"top 5 products by profit"* or *"which cities have AQI above 200?"*. Aether AI turns the question into pandas code with an LLM (Groq's `gpt-oss-120b`, with Google Gemini as an optional backup), checks the code against a strict allowlist, runs it in a sandbox, and returns a chart, a table and plain-English insights. Built-in ML tools add anomaly detection, clustering and time-series forecasting.
 
-**Live demo:** _add your Render URL here after deploying (see [DEPLOYMENT.md](DEPLOYMENT.md))_. Click **"Try the live demo"**. No sign-up is needed: it opens a guest account with a sample retail dataset already loaded.
+**Live demo:** <https://aether-frontend-f0tf.onrender.com>. Click **"Try the live demo"**. No sign-up is needed: it opens a guest account with a sample retail dataset already loaded. The app runs on Render's free tier, so the first request after a quiet spell can take up to a minute while the server wakes up.
 
 [![CI](https://github.com/TENSEI3011/Aether-AI-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/TENSEI3011/Aether-AI-Platform/actions/workflows/ci.yml)
-![Tests](https://img.shields.io/badge/tests-468%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-491%20passing-brightgreen)
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![React](https://img.shields.io/badge/react-19-61dafb)
 
@@ -15,15 +15,15 @@ Upload a CSV or Excel file and ask questions by typing or speaking, for example 
 
 | | |
 |---|---|
-| **Natural-language analytics** | Questions become pandas code (Gemini), then a chart, a data table and written insights. Follow-up questions keep conversational context ("now only for the West region"). |
-| **Voice input** | Uses browser speech recognition where available. Otherwise the server transcribes audio with Gemini, Whisper or Google STT. |
+| **Natural-language analytics** | Questions become pandas code (LLM via Groq or Gemini), then a chart, a data table and written insights. Follow-up questions keep conversational context ("now only for the West region"). |
+| **Voice input** | Uses browser speech recognition where available. Otherwise the server transcribes audio with Whisper (local or hosted on Groq), Gemini or Google STT. |
 | **Safe code execution** | LLM output never runs directly. An AST allowlist validator plus a restricted-builtins sandbox block imports, file and network I/O, dunder access and string-dispatched methods (details below). |
 | **Anomaly detection** | Isolation Forest across all meaningful numeric columns, falling back to z-scores. Row-ID columns are excluded automatically. |
 | **Clustering** | K-Means with elbow-method selection of *k*, PCA for wide data, and per-cluster profiles. |
 | **Forecasting** | Resamples to daily, weekly or monthly totals or averages, then fits Prophet (if installed) or a linear trend with confidence bands. |
 | **Dashboard** | Pin any answer to a personal dashboard. |
 | **One-click demo** | Guest accounts with sample datasets, removed automatically after 24 h. |
-| **Resilient AI layer** | Fails over across several Gemini models, tracks per-model quotas, backs off on HTTP 429 and caches responses. If every model is unavailable, a rule-based engine still answers common questions. |
+| **Resilient AI layer** | Fails over across two providers (Groq, then Gemini) and several models each, tracks per-model quotas, honours `retry-after` on HTTP 429, stops using a provider whose key is rejected, and caches responses. If every model is unavailable, a rule-based engine still answers common questions. |
 
 ## Architecture
 
@@ -36,7 +36,7 @@ flowchart LR
         API --> Pipe
         subgraph Pipe["Query pipeline"]
             direction TB
-            P1[Prompt + schema + history] --> P2[Gemini<br/>multi-model failover]
+            P1[Prompt + schema + history] --> P2[LLM router<br/>multi-provider failover]
             P2 --> P3[AST validator<br/>allowlist]
             P3 --> P4[Sandboxed executor<br/>restricted builtins]
             P4 --> P5[Chart selector + insights]
@@ -46,14 +46,15 @@ flowchart LR
     end
 
     API --> DB[(PostgreSQL / Neon<br/>users · datasets · query log)]
-    P2 --> G[Google Gemini API]
+    P2 --> G[Groq API · gpt-oss]
+    P2 -.-> G2[Google Gemini API<br/>backup]
 ```
 
 **Request flow for a question:**
 
 1. The API loads the dataset from the database. An in-process LRU cache avoids re-parsing it on every request.
 2. The prompt includes the column schema, sample values and the last few turns of the conversation.
-3. Gemini returns a short pandas expression.
+3. The first healthy model (Groq, then Gemini) returns a short pandas expression.
 4. The validator parses the expression into an AST. It rejects every node, name and attribute outside the allowlist, and checks that referenced columns exist.
 5. If the code is rejected or fails at run time, the error is sent back to the model to correct it, with up to 3 attempts in total.
 6. The code runs against a copy of the DataFrame, in a namespace that holds only `df`, `pd`, `np` and safe builtins.
@@ -80,7 +81,7 @@ The test suite includes more than 25 known sandbox-escape payloads.
 |---|---|
 | Frontend | React 19, Vite 7, React Router 7, Recharts, Axios. Signed-in pages are code-split. |
 | Backend | FastAPI, SQLAlchemy 2, Pydantic v2, pandas, NumPy |
-| AI | Google Gemini via `google-genai` (default `gemini-3.5-flash-lite`, with fallbacks) |
+| AI | Groq (`openai/gpt-oss-120b`, `gpt-oss-20b`, `whisper-large-v3-turbo`) over its OpenAI-compatible API with `httpx`; Google Gemini via `google-genai` as a backup |
 | ML | scikit-learn (Isolation Forest, K-Means, PCA), optional Prophet |
 | Auth | JWT (python-jose) and bcrypt |
 | Data | PostgreSQL (Neon) in production, SQLite locally. Uploaded files are stored in the database, so the app stays stateless. |
@@ -88,12 +89,12 @@ The test suite includes more than 25 known sandbox-escape payloads.
 
 ## Run locally
 
-**Prerequisites:** Python 3.12, Node 20+, and a free Gemini API key from <https://aistudio.google.com/apikey>. Without a key the app still runs and uses its rule-based engine.
+**Prerequisites:** Python 3.12, Node 20+, and a free Groq API key from <https://console.groq.com/keys> (a Gemini key from <https://aistudio.google.com/apikey> also works, alone or as a backup). Without a key the app still runs and uses its rule-based engine.
 
 ```bash
 git clone https://github.com/TENSEI3011/Aether-AI-Platform.git
 cd Aether-AI-Platform
-cp .env.example .env          # set GEMINI_API_KEY; SECRET_KEY is auto-generated in development
+cp .env.example .env          # set GROQ_API_KEY; SECRET_KEY is auto-generated in development
 
 # Backend  →  http://localhost:8000/docs
 cd backend
@@ -122,14 +123,14 @@ cd backend
 python -m pytest -q
 ```
 
-468 tests cover:
+491 tests cover:
 
 - the data pipeline: encodings, delimiters, profiling and schema extraction;
 - the ML services;
 - the query validator, including the sandbox-escape payloads above;
 - the executor and the API endpoints;
 - auth, rate limiting and cross-user isolation;
-- LLM failover, using a fake Gemini client;
+- LLM failover across providers and models, using a mocked Groq HTTP transport and a fake Gemini client;
 - prompt templates, visualization selection and end-to-end pipelines;
 - architecture rules, for example that the service layer never imports the web framework.
 
@@ -147,7 +148,7 @@ backend/
   auth/           JWT auth, registration, guest demo accounts
   core/           settings (pydantic-settings)
   database/       SQLAlchemy models + session
-  llm/            Gemini engine (failover, quotas, cache) + prompt templates
+  llm/            LLM router: Groq + Gemini (failover, quotas, cache) + prompt templates
   services/       pipeline + ML: validator, executor, forecaster, clustering, …
   sample_data/    demo datasets (generated by scripts/generate_sample_data.py)
   tests/          pytest suite

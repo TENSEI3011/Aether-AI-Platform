@@ -258,7 +258,7 @@ class TestEndToEndPipeline:
         os.environ["GEMINI_API_KEY"] = ""
         self.engine = LLMEngine()
         self.engine.is_stub = True
-        self.engine.use_gemini = False
+        self.engine.ai_enabled = False
 
     def _run_pipeline(self, query: str):
         """Run the full pipeline and return all outputs."""

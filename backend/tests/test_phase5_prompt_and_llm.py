@@ -167,7 +167,7 @@ class TestStubLLMGeneration:
         os.environ["GEMINI_API_KEY"] = ""
         self.engine = LLMEngine()
         self.engine.is_stub = True    # Force stub mode
-        self.engine.use_gemini = False
+        self.engine.ai_enabled = False
         os.environ["GEMINI_API_KEY"] = original_key
 
         self.schema = (
@@ -272,7 +272,7 @@ class TestConversationMemory:
         os.environ["GEMINI_API_KEY"] = ""
         self.engine = LLMEngine(memory_size=3)
         self.engine.is_stub = True
-        self.engine.use_gemini = False
+        self.engine.ai_enabled = False
 
     def test_memory_empty_initially(self):
         turns = self.engine.get_memory("session_1")

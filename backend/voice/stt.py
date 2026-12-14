@@ -11,9 +11,10 @@ PRIMARY:  OpenAI Whisper (local DL model, no API key needed)
             - Domain-specific vocabulary
           Models: tiny (39MB), base (74MB), small (244MB)
 
-FALLBACK:  Gemini audio understanding (when Whisper isn't installed,
-           e.g. on a small hosted instance; needs GEMINI_API_KEY)
-FALLBACK2: Google SpeechRecognition (if installed)
+FALLBACK:  Groq-hosted Whisper (when local Whisper isn't installed,
+           e.g. on a small hosted instance; needs GROQ_API_KEY)
+FALLBACK2: Gemini audio understanding (needs GEMINI_API_KEY)
+FALLBACK3: Google SpeechRecognition (if installed)
 
 Install Whisper: pip install openai-whisper
 ============================================================
@@ -32,7 +33,9 @@ def transcribe_audio(audio_filepath: str) -> Dict[str, Any]:
 
     Tries in order:
     1. OpenAI Whisper (local DL model — best accuracy)
-    2. Google SpeechRecognition (web API — fallback)
+    2. Whisper hosted on Groq (GROQ_API_KEY)
+    3. Gemini audio understanding (GEMINI_API_KEY)
+    4. Google SpeechRecognition (web API — fallback)
 
     Parameters:
         audio_filepath: Path to the audio file (.wav, .webm, .mp3, .ogg)
@@ -58,15 +61,23 @@ def transcribe_audio(audio_filepath: str) -> Dict[str, Any]:
         # Whisper was installed but failed for another reason — don't fallback
         return result
 
-    # ── Fallback 1: Gemini (lightweight hosted deployments) ──
+    # ── Fallback 1: Whisper hosted on Groq (lightweight deployments) ──
+    groq_result = _transcribe_groq(audio_filepath)
+    if groq_result.get("transcript"):
+        return groq_result
+
+    # ── Fallback 2: Gemini audio understanding ──
     gemini_result = _transcribe_gemini(audio_filepath)
     if gemini_result.get("transcript"):
         return gemini_result
 
-    # ── Fallback 2: Google SpeechRecognition ─────────────
+    # ── Fallback 3: Google SpeechRecognition ─────────────
     google_result = _transcribe_google(audio_filepath)
     if google_result.get("transcript") or "No STT library" not in google_result.get("error", ""):
         return google_result
+    # Report the failure of the AI provider that is actually configured
+    if groq_result.get("error") != "GROQ_API_KEY not set":
+        return groq_result
     return gemini_result if gemini_result.get("error") else google_result
 
 
@@ -153,7 +164,26 @@ def _transcribe_whisper(audio_filepath: str) -> Dict[str, Any]:
 
 
 # ─────────────────────────────────────────────────────────
-# Gemini audio transcription (Fallback 1)
+# Groq-hosted Whisper (Fallback 1)
+# ─────────────────────────────────────────────────────────
+
+def _transcribe_groq(audio_filepath: str) -> Dict[str, Any]:
+    """Send the recording to Whisper on Groq (whisper-large-v3-turbo by default)."""
+    from llm.llm_engine import llm_engine
+    if not llm_engine.has_provider("groq"):
+        return {"transcript": "", "confidence": 0.0, "language": "en", "model": "groq-whisper",
+                "error": "GROQ_API_KEY not set"}
+    text = llm_engine.transcribe_audio(audio_filepath)
+    if not text:
+        return {"transcript": "", "confidence": 0.0, "language": "en", "model": "groq-whisper",
+                "error": "Groq transcription unavailable"}
+    from core.config import settings
+    return {"transcript": text.strip().strip('"'), "confidence": 0.9, "language": "en",
+            "model": settings.GROQ_STT_MODEL}
+
+
+# ─────────────────────────────────────────────────────────
+# Gemini audio transcription (Fallback 2)
 # ─────────────────────────────────────────────────────────
 
 _AUDIO_MIME = {
@@ -171,9 +201,9 @@ def _transcribe_gemini(audio_filepath: str) -> Dict[str, Any]:
         return {"transcript": "", "confidence": 0.0, "language": "en", "model": "gemini",
                 "error": "Gemini SDK not installed"}
 
-    if not llm_engine.use_gemini:
+    if not llm_engine.has_provider("gemini"):
         return {"transcript": "", "confidence": 0.0, "language": "en", "model": "gemini",
-                "error": "Voice transcription needs Whisper or a GEMINI_API_KEY"}
+                "error": "Voice transcription needs Whisper, a GROQ_API_KEY or a GEMINI_API_KEY"}
 
     ext = os.path.splitext(audio_filepath)[1].lower()
     with open(audio_filepath, "rb") as fh:
@@ -192,7 +222,7 @@ def _transcribe_gemini(audio_filepath: str) -> Dict[str, Any]:
 
 
 # ─────────────────────────────────────────────────────────
-# Google SpeechRecognition (Fallback 2)
+# Google SpeechRecognition (Fallback 3)
 # ─────────────────────────────────────────────────────────
 
 def _transcribe_google(audio_filepath: str) -> Dict[str, Any]:

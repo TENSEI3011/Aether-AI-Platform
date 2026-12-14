@@ -4,7 +4,7 @@
  * ============================================================
  *   - Dataset picker (no more typing dataset IDs)
  *   - Suggested questions for the selected dataset
- *   - AI engine status (Gemini model or rule-based fallback)
+ *   - AI engine status (Groq / Gemini model or rule-based fallback)
  *   - Voice input, chart override, pin to dashboard
  *   - Conversation memory with a "new conversation" reset
  * ============================================================
@@ -35,10 +35,14 @@ const SECTION_LABEL = {
     letterSpacing: '0.08em', marginBottom: '0.5rem',
 }
 
-function EnginePill({ engine }) {
+const PROVIDER_NAMES = { groq: 'Groq', gemini: 'Gemini' }
+
+function EnginePill({ engine, provider }) {
     if (!engine) return null
     const fallback = engine.startsWith('keyword-stub')
-    const label = fallback ? 'Rule-based engine (AI fallback)' : `Gemini · ${engine.replace(/ \(.*\)$/, '')}`
+    const model = engine.replace(/ \(.*\)$/, '')
+    const vendor = PROVIDER_NAMES[provider] || (model.startsWith('gemini') ? 'Gemini' : 'AI')
+    const label = fallback ? 'Rule-based engine (AI fallback)' : `${vendor} · ${model}`
     const extra = engine.includes('(cached)') ? ' · cached' : engine.includes('self-corrected') ? ' · self-corrected' : ''
     return (
         <span className={`engine-pill ${fallback ? 'fallback' : ''}`} title={engine}>
@@ -262,7 +266,7 @@ function Query() {
                             <h2 style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--color-text-secondary)', margin: 0 }}>
                                 ✦ AI Analysis Results
                             </h2>
-                            <EnginePill engine={result.engine} />
+                            <EnginePill engine={result.engine} provider={result.provider} />
                             <span style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
                                 {result.result?.row_count?.toLocaleString()} rows
                                 {result.elapsed_ms != null && ` · ${(result.elapsed_ms / 1000).toFixed(1)}s`}

@@ -279,9 +279,9 @@ class _FakeAPIError(Exception):
 def _engine_with_fake_client(responses):
     from llm.llm_engine import LLMEngine
     engine = LLMEngine()
-    engine.use_gemini = True
+    engine.ai_enabled = True
     engine.is_stub = False
-    engine.models = ["model-a", "model-b"]
+    engine.routes = [("gemini", "model-a"), ("gemini", "model-b")]
     calls = []
 
     def generate_content(model, contents, config):
@@ -291,7 +291,7 @@ def _engine_with_fake_client(responses):
             raise outcome
         return types.SimpleNamespace(text=outcome)
 
-    engine.client = types.SimpleNamespace(models=types.SimpleNamespace(generate_content=generate_content))
+    engine.clients = {"gemini": types.SimpleNamespace(models=types.SimpleNamespace(generate_content=generate_content))}
     return engine, calls
 
 
@@ -324,6 +324,189 @@ def test_rate_limited_models_fall_back_to_rule_engine():
     assert result["code"] == "df.groupby('region')['sales'].mean().reset_index()"
     status = engine.get_status()
     assert {m["status"] for m in status["models"]} == {"cooling down"}
+
+
+# ── Groq (OpenAI-compatible HTTP API, mocked transport) ──
+
+import json as _json
+import time as _time
+
+import httpx
+
+
+def _groq_engine(handler, models=("groq-a", "groq-b"), gemini=None):
+    """Engine whose Groq client talks to an in-memory handler instead of the network."""
+    from llm import llm_engine as llm_mod
+    llm_mod._RESPONSE_CACHE.clear()
+    llm_mod._TEXT_CACHE.clear()
+    engine = llm_mod.LLMEngine()
+    engine.ai_enabled = True
+    engine.routes = [("groq", m) for m in models]
+    engine.clients = {"groq": llm_mod.make_groq_client("gsk_test", transport=httpx.MockTransport(handler))}
+    if gemini is not None:
+        engine.routes.append(("gemini", "gemini-x"))
+        engine.clients["gemini"] = types.SimpleNamespace(models=types.SimpleNamespace(generate_content=gemini))
+    return engine
+
+
+def _chat_reply(content):
+    return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": content}}]})
+
+
+def test_groq_generates_code_with_expected_request():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return _chat_reply("```python\ndf.groupby('region')['sales'].sum().reset_index()\n```")
+
+    engine = _groq_engine(handler, models=("openai/gpt-oss-120b",))
+    result = engine.generate_code("total sales by region", SCHEMA)
+
+    assert result["code"] == "df.groupby('region')['sales'].sum().reset_index()"
+    assert result["engine"] == "openai/gpt-oss-120b"
+    assert result["provider"] == "groq"
+    request = seen[0]
+    assert str(request.url) == "https://api.groq.com/openai/v1/chat/completions"
+    assert request.headers["authorization"] == "Bearer gsk_test"
+    body = _json.loads(request.content)
+    assert body["model"] == "openai/gpt-oss-120b"
+    assert body["reasoning_effort"] == "low"
+    assert body["max_completion_tokens"] == 2048
+    assert "total sales by region" in body["messages"][0]["content"]
+    assert engine.get_status()["engine"] == "groq"
+
+
+def test_groq_strips_think_tags_and_sends_no_reasoning_effort_to_other_models():
+    bodies = []
+
+    def handler(request):
+        bodies.append(_json.loads(request.content))
+        return _chat_reply("<think>sum the sales column</think>\n```python\ndf['sales'].sum()\n```")
+
+    engine = _groq_engine(handler, models=("qwen/qwen3.8-27b",))
+    assert engine.generate_code("total sales", SCHEMA)["code"] == "df['sales'].sum()"
+    assert "reasoning_effort" not in bodies[0]
+
+
+def test_groq_rate_limit_honours_retry_after_and_fails_over():
+    def handler(request):
+        if _json.loads(request.content)["model"] == "groq-a":
+            return httpx.Response(429, headers={"retry-after": "7"},
+                                  json={"error": {"message": "Rate limit reached for model groq-a on "
+                                                             "tokens per minute (TPM)", "type": "tokens"}})
+        return _chat_reply("df['sales'].mean()")
+
+    engine = _groq_engine(handler)
+    result = engine.generate_code("mean sales", SCHEMA)
+    assert result["engine"] == "groq-b"
+    remaining = engine._cooldown_until["groq-a"] - _time.time()
+    assert 6 < remaining <= 8
+    states = {m["model"]: m["status"] for m in engine.get_status()["models"]}
+    assert states == {"groq-a": "cooling down", "groq-b": "ready"}
+
+
+def test_rejected_groq_key_fails_over_to_gemini_and_stays_skipped():
+    groq_calls = []
+
+    def handler(request):
+        groq_calls.append(request)
+        return httpx.Response(401, json={"error": {"message": "Invalid API Key",
+                                                   "type": "invalid_request_error"}})
+
+    def gemini(model, contents, config):
+        return types.SimpleNamespace(text="df['sales'].max()")
+
+    engine = _groq_engine(handler, gemini=gemini)
+    first = engine.generate_code("largest sale", SCHEMA)
+    assert (first["engine"], first["provider"]) == ("gemini-x", "gemini")
+    engine.generate_code("biggest sale value", SCHEMA)
+    assert len(groq_calls) == 1          # the rejected key is not retried
+    status = engine.get_status()
+    assert status["providers"]["groq"]["api_key_valid"] is False
+    assert status["api_key_valid"] is False
+    assert status["engine"] == "gemini"
+    assert {m["status"] for m in status["models"] if m["provider"] == "groq"} == {"key rejected"}
+
+
+def test_audio_prompts_skip_groq():
+    groq_calls = []
+
+    def handler(request):
+        groq_calls.append(request)
+        return _chat_reply("never used")
+
+    engine = _groq_engine(handler)
+    assert engine.generate_text([b"audio bytes", "Transcribe this"]) is None
+    engine = _groq_engine(handler, gemini=lambda model, contents, config: types.SimpleNamespace(text="hello"))
+    assert engine.generate_text([b"audio bytes", "Transcribe this"]) == "hello"
+    assert groq_calls == []
+
+
+@pytest.mark.parametrize("provider, code, message, key_rejected, retired, cooldown", [
+    ("groq", 401, "Invalid API Key", True, False, None),
+    ("groq", 403, "permission denied for this model", False, True, None),
+    ("gemini", 403, "PERMISSION_DENIED", True, False, None),
+    ("groq", 400, "The model `old` has been decommissioned", False, True, None),
+    ("groq", 429, "Rate limit reached on requests per day (RPD). Please try again in 1m26.4s", False, False, 3601),
+    ("groq", 429, "Rate limit reached on tokens per minute (TPM). Please try again in 7.5s", False, False, 8.5),
+    ("groq", 503, "Service Unavailable", False, False, 15),
+])
+def test_api_error_classification(provider, code, message, key_rejected, retired, cooldown):
+    from llm.llm_engine import LLMEngine, ProviderHTTPError
+    engine = LLMEngine()
+    reason = engine._handle_api_error(provider, "m", ProviderHTTPError(code, message))
+    assert (provider in engine._invalid_keys) is key_rejected, reason
+    assert ("m" in engine._retired_models) is retired, reason
+    if cooldown is None:
+        assert "m" not in engine._cooldown_until
+    else:
+        assert engine._cooldown_until["m"] - _time.time() == pytest.approx(min(cooldown, 3600), abs=1.5)
+
+
+def test_groq_whisper_transcription(tmp_path, monkeypatch):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"text": " Total sales by region "})
+
+    audio = tmp_path / "question.webm"
+    audio.write_bytes(b"fake-webm-bytes")
+    engine = _groq_engine(handler)
+
+    from voice import stt
+    import llm.llm_engine as llm_mod
+    monkeypatch.setattr(llm_mod, "llm_engine", engine)
+    monkeypatch.setattr(stt, "_transcribe_whisper", lambda path: {"transcript": "", "error": "not_installed"})
+    result = stt.transcribe_audio(str(audio))
+
+    assert result["transcript"] == "Total sales by region"
+    assert result["model"] == "whisper-large-v3-turbo"
+    request = seen[0]
+    assert str(request.url) == "https://api.groq.com/openai/v1/audio/transcriptions"
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    assert b"whisper-large-v3-turbo" in request.content
+    assert b'filename="question.webm"' in request.content
+
+
+def test_routes_follow_provider_order(monkeypatch):
+    from core.config import settings
+    from llm.llm_engine import LLMEngine
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_example")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_example")
+
+    routes = LLMEngine().routes
+    assert routes[:2] == [("groq", "openai/gpt-oss-120b"), ("groq", "openai/gpt-oss-20b")]
+    assert {p for p, _ in routes[2:]} == {"gemini"}
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER_ORDER", "gemini, groq")
+    assert LLMEngine().routes[0][0] == "gemini"
+
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    engine = LLMEngine()
+    assert {p for p, _ in engine.routes} == {"groq"}
+    assert engine.ai_enabled and engine.has_provider("groq") and not engine.has_provider("gemini")
 
 
 def test_rule_engine_whole_word_matching():
@@ -467,3 +650,113 @@ def test_forecast_drops_partial_first_and_last_weeks():
     hist = forecast_series(df, "day", "sales", periods=2, freq="W", agg="sum")["historical"]
     assert hist[0]["ds"] == "2024-01-14" and hist[-1]["ds"] == "2024-03-03"
     assert {p["y"] for p in hist} == {700.0}   # only full 7-day weeks remain
+
+
+# ── Token budget, insight routing and result serialisation ──
+
+def test_insights_use_the_light_groq_model_and_skip_single_values(monkeypatch):
+    from services import insight_generator
+    import llm.llm_engine as llm_mod
+    models = []
+
+    def handler(request):
+        models.append(_json.loads(request.content)["model"])
+        return _chat_reply("• East leads with 900.\n• West trails at 100.\n• Spread is wide.")
+
+    engine = _groq_engine(handler, models=("openai/gpt-oss-120b", "openai/gpt-oss-20b"))
+    monkeypatch.setattr(llm_mod, "llm_engine", engine)
+
+    grouped = [{"region": "East", "revenue": 900.0}, {"region": "West", "revenue": 100.0}]
+    result = insight_generator.generate_insights(grouped, ["region", "revenue"], "revenue by region")
+    assert result["engine"] == "groq"
+    assert result["summary"].startswith("• East leads")
+    assert models == ["openai/gpt-oss-20b"]          # GROQ_INSIGHT_MODEL, not the code model
+
+    single = insight_generator.generate_insights([{"value": 1798}], ["value"], "how many online orders")
+    assert single["engine"] == "statistical"
+    assert single["summary"] == "The answer is 1,798."
+    assert models == ["openai/gpt-oss-20b"]          # no extra API call
+
+
+def test_light_routes_keep_gemini_as_backup():
+    engine = _groq_engine(lambda r: _chat_reply("x"), models=("openai/gpt-oss-120b", "openai/gpt-oss-20b"),
+                          gemini=lambda model, contents, config: types.SimpleNamespace(text="y"))
+    assert engine._routes_for(light=True) == [("groq", "openai/gpt-oss-20b"), ("gemini", "gemini-x")]
+    assert engine._routes_for(light=False) == engine.routes
+
+
+def test_insight_prompt_shows_rows_and_warns_about_subsets():
+    from services.insight_generator import _build_insight_prompt
+    rows = [{"order_id": i, "region": "West", "revenue": 100.0 + i} for i in range(40)]
+    prompt = _build_insight_prompt("orders in the West", rows, ["order_id", "region", "revenue"], total_rows=697)
+    assert "Result (697 rows):" in prompt
+    assert "0,West,100.0" in prompt
+    assert "(first 12 of 697 rows" in prompt
+    assert "do not say a\ncategory is the only one" in prompt
+    assert "revenue: min=100.00, max=139.00" in prompt
+    assert "order_id: min" not in prompt                # identifiers are not statistics
+
+
+def test_statistical_insights_report_full_row_count_and_single_rows():
+    from services.insight_generator import _statistical_insights
+    rows = [{"order_id": i, "revenue": float(i % 7)} for i in range(500)]
+    result = _statistical_insights(rows, ["order_id", "revenue"], total_rows=697)
+    assert result["row_count"] == 697
+    assert result["summary"].startswith("The result contains 697 row(s)")
+    assert "order_id" not in " ".join(result["highlights"])
+    one = _statistical_insights([{"channel": "Online", "revenue": 997.0115}], ["channel", "revenue"])
+    assert one["summary"] == "Online: 'revenue' = 997.01."
+
+
+def test_periods_and_intervals_serialise_as_labels():
+    df = pd.DataFrame({"date": pd.date_range("2024-01-01", periods=90, freq="D"),
+                       "age": list(range(20, 65)) * 2, "sales": range(90)})
+    monthly = execute_query(df, "df.groupby(df['date'].dt.to_period('M'))['sales'].sum().reset_index()")
+    assert monthly["success"], monthly["error"]
+    assert [r["date"] for r in monthly["data"]] == ["2024-01", "2024-02", "2024-03"]
+    bands = execute_query(df, "df.groupby(pd.cut(df['age'], [19, 40, 64]))['sales'].mean().reset_index()")
+    assert bands["success"], bands["error"]
+    assert [r["age"] for r in bands["data"]] == ["(19, 40]", "(40, 64]"]
+
+
+def test_analysis_prompt_is_compact_and_cache_friendly():
+    from llm.prompt_templates import build_analysis_prompt
+    a = build_analysis_prompt("total sales", "SCHEMA A")
+    b = build_analysis_prompt("now only for West", "SCHEMA B", conversation_history="CONVERSATION HISTORY:\n[Turn 1] x")
+    fixed = a.index("DATASET SCHEMA:")
+    assert fixed < 2800                                  # ~700 tokens of fixed instructions
+    assert a[:fixed] == b[:fixed]                        # identical prefix → provider-side prompt caching
+    assert b.index("SCHEMA B") < b.index("CONVERSATION HISTORY") < b.index("USER QUESTION")
+
+
+def test_one_row_insight_prompt_asks_for_a_single_sentence():
+    from services.insight_generator import _build_insight_prompt
+    one = _build_insight_prompt("best channel", [{"channel": "Online", "revenue": 997.01}], ["channel", "revenue"])
+    many = _build_insight_prompt("by channel", [{"channel": "Online", "revenue": 997.01},
+                                                {"channel": "Retail", "revenue": 500.0}], ["channel", "revenue"])
+    assert "Write ONE bullet" in one and "EXACTLY 3" not in one
+    assert "Write EXACTLY 3 bullet points" in many
+
+
+def test_identical_text_prompts_are_served_from_cache():
+    from llm import llm_engine as llm_mod
+    llm_mod._TEXT_CACHE.clear()
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return _chat_reply("• East leads.")
+
+    engine = _groq_engine(handler)
+    assert engine.generate_text("summarise: East 900, West 100", light=True) == "• East leads."
+    assert engine.generate_text("summarise: East 900, West 100", light=True) == "• East leads."
+    assert len(calls) == 1
+    assert engine.generate_text("summarise: East 901, West 100", light=True) == "• East leads."
+    assert len(calls) == 2
+
+
+def test_legacy_health_path_is_kept(client):
+    """Hosts configured for the v1 backend poll /health; it must stay available."""
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"

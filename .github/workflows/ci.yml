@@ -30,7 +30,8 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - name: Run pytest
         env:
-          GEMINI_API_KEY: ""          # tests are hermetic: no network LLM calls
+          GROQ_API_KEY: ""            # tests are hermetic: no network LLM calls
+          GEMINI_API_KEY: ""
         run: python -m pytest -q -p no:cacheprovider
 
   frontend:

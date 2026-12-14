@@ -154,6 +154,7 @@ def ask_query(
     generated_code = None
     explanation = None
     engine = None
+    provider = None
     validation = None
     exec_result = None
     attempt = 0
@@ -171,7 +172,8 @@ def ask_query(
                 session_id=session_id,
             )
         else:
-            logger.info("QueryPipeline: Retry %d/%d — correcting code", attempt, MAX_RETRIES)
+            logger.info("QueryPipeline: Retry %d/%d — correcting code after: %s",
+                        attempt, MAX_RETRIES, (last_error or "")[:200])
             llm_result = llm_engine.generate_code_with_correction(
                 req.query,
                 schema_summary,
@@ -184,6 +186,7 @@ def ask_query(
         generated_code = llm_result["code"]
         explanation = llm_result["explanation"]
         engine = llm_result.get("engine")
+        provider = llm_result.get("provider")
 
         # ── 3. Validate ───────────────────────────────────
         validation = validate_query(generated_code, column_names)
@@ -250,6 +253,7 @@ def ask_query(
         data=exec_result["data"],
         columns=exec_result["columns"],
         natural_query=req.query,
+        total_rows=exec_result["row_count"],
     )
 
     # ── 7. Log the successful query ───────────────────────
@@ -268,6 +272,7 @@ def ask_query(
         "generated_code": generated_code,
         "explanation": explanation,
         "engine": engine,
+        "provider": provider,         # "groq", "gemini" or None (rule engine)
         "validation_warnings": validation["warnings"],
         "retries": attempt,           # How many attempts it took (self-correction)
         "elapsed_ms": int((time.perf_counter() - started) * 1000),

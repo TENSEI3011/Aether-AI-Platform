@@ -15,9 +15,10 @@ import os
 
 # ── Hermetic test environment ─────────────────────────────
 # Set BEFORE any app module is imported (pydantic settings read env at import):
-#   • no real Gemini calls (the keyword engine is deterministic and free)
+#   • no real Groq / Gemini calls (the keyword engine is deterministic and free)
 #   • a throwaway SQLite DB instead of the developer's database.db
 #   • rate limiting off (tests fire many requests from one client)
+os.environ["GROQ_API_KEY"] = ""
 os.environ["GEMINI_API_KEY"] = ""
 os.environ["DATABASE_URL"] = "sqlite:///./test_app.db"
 os.environ["RATE_LIMIT_ENABLED"] = "false"

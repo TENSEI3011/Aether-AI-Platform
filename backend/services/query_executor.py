@@ -102,6 +102,18 @@ def _json_scalar(value):
     return value
 
 
+def _jsonable_column(series: pd.Series) -> pd.Series:
+    """Periods (to_period('M')) and intervals (pd.cut) become readable labels: '2024-01', '(18, 32]'."""
+    if isinstance(series.dtype, (pd.PeriodDtype, pd.IntervalDtype)):
+        return series.astype(str)
+    if series.dtype == object or isinstance(series.dtype, pd.CategoricalDtype):
+        labelled = series.astype(object).map(
+            lambda v: str(v) if isinstance(v, (pd.Period, pd.Interval)) else v)
+        if not labelled.equals(series.astype(object)):
+            return labelled
+    return series
+
+
 def _frame_to_payload(frame: pd.DataFrame, total_rows: int) -> Dict[str, Any]:
     """Serialise a DataFrame into the API result shape."""
     frame = frame.copy()
@@ -140,7 +152,9 @@ def _frame_to_payload(frame: pd.DataFrame, total_rows: int) -> Dict[str, Any]:
             unique_cols.append(col)
     frame.columns = unique_cols
 
-    truncated = frame.head(MAX_RESULT_ROWS)
+    truncated = frame.head(MAX_RESULT_ROWS).copy()
+    for col in truncated.columns:
+        truncated[col] = _jsonable_column(truncated[col])
     return {
         "success": True,
         "data": json.loads(truncated.to_json(orient="records", date_format="iso")),

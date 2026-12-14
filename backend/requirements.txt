@@ -28,7 +28,8 @@ openpyxl>=3.1.2,<4.0
 # Machine Learning: Isolation Forest, K-Means, PCA
 scikit-learn>=1.4,<2.0
 
-# LLM (Google Gemini)
+# LLM: Groq (OpenAI-compatible HTTP API) and Google Gemini
+httpx>=0.27,<1.0
 google-genai>=1.0
 
 # Configuration

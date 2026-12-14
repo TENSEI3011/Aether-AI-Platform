@@ -135,11 +135,15 @@ def health():
     return JSONResponse(body, status_code=200 if db_ok else 503)
 
 
+# Older deployments point the host's health check at /health
+app.add_api_route("/health", health, methods=["GET"], include_in_schema=False)
+
+
 @app.get("/api/llm-status", tags=["Root"])
 def llm_status():
     """
     Returns the current AI engine status: active engine/model, per-model
-    health, today's Gemini usage vs. budget and response-cache stats.
+    health, today's AI usage vs. budget and response-cache stats.
     """
     from llm.llm_engine import llm_engine
     return llm_engine.get_status()

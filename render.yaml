@@ -2,9 +2,11 @@
 # Render Blueprint — Aether AI
 # ============================================================
 # Render dashboard → New → Blueprint → pick this repo.
-# You will be prompted for the two `sync: false` secrets:
+# You will be prompted for the `sync: false` secrets:
 #   DATABASE_URL    Neon connection string (postgresql://...)
-#   GEMINI_API_KEY  https://aistudio.google.com/apikey
+#   GROQ_API_KEY    https://console.groq.com/keys
+#   GEMINI_API_KEY  optional backup: https://aistudio.google.com/apikey
+#                   (leave a key empty to skip that provider)
 # See DEPLOYMENT.md for the full walkthrough.
 # ============================================================
 
@@ -23,6 +25,8 @@ services:
       - key: SECRET_KEY
         generateValue: true          # random, stable across deploys
       - key: DATABASE_URL
+        sync: false
+      - key: GROQ_API_KEY
         sync: false
       - key: GEMINI_API_KEY
         sync: false

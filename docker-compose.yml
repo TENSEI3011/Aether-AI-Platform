@@ -1,7 +1,7 @@
 # ============================================================
 # Docker Compose — Aether AI (local production-like stack)
 # ============================================================
-#   cp .env.example .env      # then set SECRET_KEY and GEMINI_API_KEY
+#   cp .env.example .env      # then set SECRET_KEY and GROQ_API_KEY
 #   docker compose up --build
 #   open http://localhost:8000
 #

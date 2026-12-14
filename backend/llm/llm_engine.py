@@ -2,22 +2,23 @@
 ============================================================
 LLM Engine — Generates Pandas code from natural language
 ============================================================
-PRIMARY:  Google Gemini (model configurable, default Flash-Lite)
-          with automatic multi-model failover
+PRIMARY:  Groq (OpenAI-compatible API, default openai/gpt-oss-120b)
+          and/or Google Gemini — providers are tried in
+          LLM_PROVIDER_ORDER, each with its own list of models
 FALLBACK: Rule-based keyword engine (no API key / quota exhausted)
 
 ENHANCEMENTS:
-  ✅ Multi-model failover — if a model is retired (404), rate
-     limited (429) or out of daily quota, the next model in
-     GEMINI_FALLBACK_MODELS is tried automatically.
+  ✅ Multi-provider, multi-model failover — if a model is retired
+     (404), rate limited (429), out of daily quota, or its
+     provider rejects the key, the next model / provider is tried.
   ✅ Quota guard — per-model daily budget + cooldowns that honour
-     the API's retry delay, so the free tier is never hammered.
+     the API's retry delay, so free tiers are never hammered.
   ✅ Conversation Memory (Multi-turn ICL) — last N Q&A pairs
      are injected into the prompt for context-aware queries.
   ✅ Semantic Column Matching — uses MiniLM embeddings (when
      installed) to find the closest column name.
   ✅ Self-Correction Retry — on code failure, the error is
-     fed back to Gemini to get a corrected version.
+     fed back to the model to get a corrected version.
   ✅ Response cache — identical questions don't spend quota.
 
 IMPORTANT:
@@ -42,6 +43,9 @@ logger = logging.getLogger(__name__)
 # ── Response cache (saves API calls for duplicate queries) ────
 _RESPONSE_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 _CACHE_MAX_SIZE = 200
+# Free-form text (insights) keyed by prompt: demo visitors ask the same questions
+_TEXT_CACHE: "OrderedDict[str, Tuple[str, Optional[str]]]" = OrderedDict()
+_TEXT_CACHE_MAX_SIZE = 200
 
 # ── Daily usage per model: {"YYYY-MM-DD": {model: count}} ────
 _daily_usage: Dict[str, Dict[str, int]] = {}
@@ -55,6 +59,13 @@ try:
 except ImportError:
     _GEMINI_SDK_AVAILABLE = False
 
+# -- HTTP client for OpenAI-compatible providers (Groq) --
+try:
+    import httpx
+    _HTTPX_AVAILABLE = True
+except ImportError:
+    _HTTPX_AVAILABLE = False
+
 # -- Semantic matching (optional, enhances column resolution) --
 try:
     from services.semantic_matcher import enrich_schema_with_semantic_matches
@@ -64,9 +75,68 @@ except ImportError:
 
 from core.config import settings
 
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+_KEY_PAGES = {"groq": "https://console.groq.com/keys", "gemini": "https://aistudio.google.com/apikey"}
+_KEY_PREFIXES = {"groq": "gsk_", "gemini": "AIza"}
+PROVIDER_LABELS = {"groq": "Groq", "gemini": "Gemini"}
+
 
 class LLMUnavailableError(RuntimeError):
-    """Raised when no Gemini model can serve the request right now."""
+    """Raised when no AI model can serve the request right now."""
+
+
+class ProviderHTTPError(Exception):
+    """HTTP error from an OpenAI-compatible provider, with the server's retry hint."""
+
+    def __init__(self, code: int, message: str, retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.code = code
+        self.retry_after = retry_after
+
+
+class _EmptyResponse(Exception):
+    """The model answered with no usable text."""
+
+
+def make_groq_client(api_key: str, transport: Any = None) -> "httpx.Client":
+    """HTTP client for Groq's OpenAI-compatible API (transport is injectable for tests)."""
+    return httpx.Client(
+        base_url=GROQ_BASE_URL,
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=httpx.Timeout(30.0, connect=10.0),
+        transport=transport,
+    )
+
+
+def _provider_error(response: Any) -> ProviderHTTPError:
+    """Turn an HTTP error response ({"error": {"message": ...}}) into ProviderHTTPError."""
+    try:
+        body = response.json()
+        err = body.get("error") if isinstance(body, dict) else None
+        message = (err.get("message") if isinstance(err, dict) else err) or response.text
+    except ValueError:
+        message = response.text
+    retry_after = None
+    header = response.headers.get("retry-after")
+    if header:
+        try:
+            retry_after = float(header)
+        except ValueError:
+            pass
+    return ProviderHTTPError(response.status_code, f"{response.status_code}: {str(message)[:300]}", retry_after)
+
+
+def _strip_reasoning(text: str) -> str:
+    """Drop <think>…</think> blocks that some reasoning models put in the answer."""
+    return re.sub(r"<think>.*?(?:</think>|$)", "", text or "", flags=re.DOTALL).strip()
+
+
+def _setting(name: str) -> str:
+    """Environment variable first (tests and hosts set these), then .env via settings."""
+    value = os.getenv(name)
+    if value is None:
+        value = getattr(settings, name, "")
+    return (value or "").strip()
 
 
 # ── Conversation History Entry ────────────────────────────
@@ -183,19 +253,24 @@ class LLMEngine:
     """
     LLM integration for natural-language → Pandas code generation.
 
-    Uses Google Gemini when GEMINI_API_KEY is set, trying each model in
-    settings.gemini_models until one succeeds. Falls back to a rule-based
-    keyword engine when no key is set or every model is unavailable.
+    Builds a route list of (provider, model) pairs from the providers
+    that have an API key (GROQ_API_KEY, GEMINI_API_KEY), in
+    LLM_PROVIDER_ORDER, and tries each route until one succeeds.
+    Falls back to a rule-based keyword engine when no key is set or
+    every route is unavailable.
     """
 
     def __init__(self, memory_size: int = 5):
-        self.api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-
-        self.use_gemini = _GEMINI_SDK_AVAILABLE and bool(self.api_key)
-        self.is_stub = not self.use_gemini
-        self.models: List[str] = settings.gemini_models
-        self.key_invalid = False
+        self.api_keys: Dict[str, str] = {
+            "groq": _setting("GROQ_API_KEY"),
+            "gemini": _setting("GEMINI_API_KEY"),
+        }
+        self.clients: Dict[str, Any] = {}
+        self.routes: List[Tuple[str, str]] = []      # (provider, model), in failover order
+        self._daily_limits: Dict[str, int] = {}
+        self._invalid_keys: set = set()               # providers whose key was rejected
         self.last_model_used: Optional[str] = None
+        self.last_provider: Optional[str] = None
         self.last_error: Optional[str] = None
 
         # Per-model health: retired models and rate-limit cooldowns
@@ -206,26 +281,72 @@ class LLMEngine:
         self._memory: Dict[str, deque] = {}
         self._memory_size = memory_size
 
-        if self.use_gemini:
-            try:
-                http_options = genai_types.HttpOptions(timeout=30_000)  # milliseconds
-                self.client = genai.Client(api_key=self.api_key, http_options=http_options)
-            except Exception:  # older SDKs without HttpOptions
-                self.client = genai.Client(api_key=self.api_key)
-            logger.info("LLMEngine: Gemini active | models: %s", ", ".join(self.models))
-            if not self.api_key.startswith("AIza"):
-                logger.warning(
-                    "LLMEngine: GEMINI_API_KEY does not look like a Gemini API key "
-                    "(keys from https://aistudio.google.com/apikey start with 'AIza'); "
-                    "Google may reject it and the rule-based engine will be used.")
+        for provider in settings.provider_order:
+            if not self.api_keys.get(provider):
+                continue
+            client = self._make_client(provider)
+            if client is None:
+                continue
+            self.clients[provider] = client
+            limit = settings.GROQ_DAILY_LIMIT if provider == "groq" else settings.GEMINI_DAILY_LIMIT
+            for model in settings.models_for(provider):
+                if model not in self._daily_limits:
+                    self.routes.append((provider, model))
+                    self._daily_limits[model] = limit
+
+        self.ai_enabled = bool(self.routes)
+        self.is_stub = not self.ai_enabled
+        if self.ai_enabled:
+            logger.info("LLMEngine: AI active | routes: %s",
+                        ", ".join(f"{p}:{m}" for p, m in self.routes))
             if _SEMANTIC_AVAILABLE:
                 logger.info("LLMEngine: Semantic column matching enabled")
         else:
-            self.client = None
+            logger.warning("LLMEngine: no GROQ_API_KEY or GEMINI_API_KEY in use — using keyword engine")
+
+    def _make_client(self, provider: str) -> Any:
+        """Create the API client for a provider, or None when its SDK is missing."""
+        key = self.api_keys[provider]
+        if not key.startswith(_KEY_PREFIXES[provider]):
+            logger.warning(
+                "LLMEngine: %s_API_KEY does not look like a %s key (keys from %s start with %r); "
+                "it may be rejected and the next provider or the rule-based engine will be used.",
+                provider.upper(), PROVIDER_LABELS[provider], _KEY_PAGES[provider], _KEY_PREFIXES[provider])
+        if provider == "groq":
+            if not _HTTPX_AVAILABLE:
+                logger.warning("LLMEngine: httpx not installed — Groq disabled")
+                return None
+            return make_groq_client(key)
+        if provider == "gemini":
             if not _GEMINI_SDK_AVAILABLE:
-                logger.warning("LLMEngine: google-genai not installed — using keyword engine")
-            else:
-                logger.warning("LLMEngine: GEMINI_API_KEY not set — using keyword engine")
+                logger.warning("LLMEngine: google-genai not installed — Gemini disabled")
+                return None
+            try:
+                return genai.Client(api_key=key, http_options=genai_types.HttpOptions(timeout=30_000))
+            except Exception:  # older SDKs without HttpOptions
+                return genai.Client(api_key=key)
+        return None
+
+    # ---------------------------------------------------------
+    # Route helpers
+    # ---------------------------------------------------------
+
+    @property
+    def models(self) -> List[str]:
+        """Model names in failover order."""
+        return [m for _, m in self.routes]
+
+    def has_provider(self, provider: str) -> bool:
+        """True when the provider is configured and its key hasn't been rejected."""
+        return provider in self.clients and provider not in self._invalid_keys
+
+    @property
+    def key_invalid(self) -> bool:
+        """True when every configured provider rejected its key."""
+        return bool(self.clients) and all(p in self._invalid_keys for p in self.clients)
+
+    def _ai_configured(self) -> bool:
+        return self.ai_enabled and any(self.has_provider(p) for p, _ in self.routes)
 
     # ---------------------------------------------------------
     # Quota helpers
@@ -239,8 +360,11 @@ class LLMEngine:
         return self._usage_today().get(model, 0)
 
     def _quota_used_today(self) -> int:
-        """Total Gemini calls made today across all models."""
-        return sum(self._usage_today().values())
+        """Total calls made today across the chat models."""
+        return sum(self._quota_used(m) for m in self.models)
+
+    def _limit(self, model: str) -> int:
+        return self._daily_limits.get(model, settings.GEMINI_DAILY_LIMIT)
 
     def _increment_quota(self, model: str) -> None:
         with _usage_lock:
@@ -255,13 +379,11 @@ class LLMEngine:
         return (
             model not in self._retired_models
             and self._cooldown_until.get(model, 0) <= time.time()
-            and self._quota_used(model) < settings.GEMINI_DAILY_LIMIT
+            and self._quota_used(model) < self._limit(model)
         )
 
-    def _gemini_ready(self) -> bool:
-        return self.use_gemini and not self.key_invalid and any(
-            self._model_available(m) for m in self.models
-        )
+    def _ai_ready(self) -> bool:
+        return any(self.has_provider(p) and self._model_available(m) for p, m in self.routes)
 
     # ---------------------------------------------------------
     # Cache helpers
@@ -290,86 +412,191 @@ class LLMEngine:
             _RESPONSE_CACHE.popitem(last=False)
 
     # ---------------------------------------------------------
-    # Gemini transport with failover
+    # Transport with failover
     # ---------------------------------------------------------
 
-    def _handle_api_error(self, model: str, error: Exception) -> str:
-        """Classify an API error, update model health, return a short reason."""
+    def _handle_api_error(self, provider: str, model: str, error: Exception) -> str:
+        """Classify an API error, update model / provider health, return a short reason."""
+        if _HTTPX_AVAILABLE and isinstance(error, httpx.TransportError):
+            self._cooldown_until[model] = time.time() + 15
+            return "network error or timeout"
+
         code = getattr(error, "code", None)
         message = str(error)
         lowered = message.lower()
 
-        if code == 404 or "not found" in lowered or "is not supported" in lowered:
+        if code == 404 or "not found" in lowered or "is not supported" in lowered \
+                or "does not exist" in lowered or "decommissioned" in lowered:
             self._retired_models.add(model)
             return "model not available"
         if code == 429 or "resource_exhausted" in lowered or "quota" in lowered:
+            retry_after = getattr(error, "retry_after", None)
             retry = re.search(r"retry(?:Delay|_delay)?['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", message, re.I)
-            if "perday" in lowered.replace("_", "").replace(" ", ""):
+            again = re.search(r"try again in (?:(\d+)m)?(\d+(?:\.\d+)?)s", message, re.I)
+            if retry_after:
+                delay = float(retry_after) + 1
+            elif "perday" in lowered.replace("_", "").replace(" ", ""):
                 delay = 3600.0
             elif retry:
                 delay = float(retry.group(1)) + 1
+            elif again:
+                delay = int(again.group(1) or 0) * 60 + float(again.group(2)) + 1
             else:
                 delay = 60.0
+            delay = min(max(delay, 1.0), 3600.0)
             self._cooldown_until[model] = time.time() + delay
             return f"rate limited (retry in {int(delay)}s)"
-        if code in (401, 403) or "api key not valid" in lowered or "api_key_invalid" in lowered \
-                or "permission" in lowered:
-            self.key_invalid = True
-            return "API key rejected - create a new key at https://aistudio.google.com/apikey"
+        if code == 401 or "api key not valid" in lowered or "api_key_invalid" in lowered \
+                or "invalid api key" in lowered \
+                or (provider == "gemini" and (code == 403 or "permission" in lowered)):
+            self._invalid_keys.add(provider)
+            return f"API key rejected - create a new key at {_KEY_PAGES.get(provider, provider)}"
+        if code == 403:
+            self._retired_models.add(model)
+            return "model not permitted for this key"
         if code is not None and code >= 500:
             self._cooldown_until[model] = time.time() + 15
             return "server error"
         return f"error: {message[:120]}"
 
-    def _call_gemini(self, prompt: Any, temperature: float, max_output_tokens: int) -> Tuple[str, str]:
+    def _groq_chat(self, model: str, prompt: str, temperature: float, max_output_tokens: int) -> str:
+        """One chat completion on Groq's OpenAI-compatible endpoint."""
+        body: Dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temperature,
+            "top_p": 0.9,
+            "max_completion_tokens": max_output_tokens,
+        }
+        if model.startswith("openai/gpt-oss"):
+            # Reasoning stays in a separate field; "low" keeps answers fast
+            # and leaves most of the token budget for the answer itself.
+            body["reasoning_effort"] = "low"
+        response = self.clients["groq"].post("/chat/completions", json=body)
+        if response.status_code >= 400:
+            raise _provider_error(response)
+        data = response.json()
+        choices = data.get("choices") or []
+        message = (choices[0].get("message") or {}) if choices else {}
+        return _strip_reasoning(message.get("content") or "")
+
+    def _gemini_content(self, model: str, prompt: Any, temperature: float, max_output_tokens: int) -> str:
+        """One generate_content call on Gemini."""
+        response = self.clients["gemini"].models.generate_content(
+            model=model,
+            contents=prompt,
+            config=genai_types.GenerateContentConfig(
+                temperature=temperature,
+                # Thinking tokens count towards this limit on newer
+                # models, so leave generous headroom.
+                max_output_tokens=max_output_tokens,
+                top_p=0.9,
+            ),
+        )
+        return (getattr(response, "text", None) or "").strip()
+
+    def _routes_for(self, light: bool) -> List[Tuple[str, str]]:
         """
-        Send a prompt to the first healthy model.
+        Routes in failover order. Light work (insights) uses only
+        GROQ_INSIGHT_MODEL on Groq, keeping the primary model's per-model
+        rate limit for code generation; Gemini routes follow unchanged.
+        """
+        if not light or not any(p == "groq" for p, _ in self.routes):
+            return self.routes
+        model = settings.GROQ_INSIGHT_MODEL.strip()
+        if not model:
+            return self.routes
+        self._daily_limits.setdefault(model, settings.GROQ_DAILY_LIMIT)
+        return [("groq", model)] + [r for r in self.routes if r[0] != "groq"]
+
+    def _call_llm(self, prompt: Any, temperature: float, max_output_tokens: int,
+                  light: bool = False) -> Tuple[str, str]:
+        """
+        Send a prompt to the first healthy route.
         Returns (response_text, model_name); raises LLMUnavailableError.
+        Non-text prompts (e.g. audio parts) only go to Gemini.
         """
-        if not self.use_gemini or self.key_invalid:
-            raise LLMUnavailableError("Gemini is not configured")
+        if not self._ai_configured():
+            raise LLMUnavailableError("no AI provider is configured")
 
         reasons = []
-        for model in self.models:
-            if not self._model_available(model):
+        for provider, model in self._routes_for(light):
+            if not self.has_provider(provider) or not self._model_available(model):
+                continue
+            if provider == "groq" and not isinstance(prompt, str):
                 continue
             try:
                 self._increment_quota(model)
-                response = self.client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config=genai_types.GenerateContentConfig(
-                        temperature=temperature,
-                        # Thinking tokens count towards this limit on newer
-                        # models, so leave generous headroom.
-                        max_output_tokens=max_output_tokens,
-                        top_p=0.9,
-                    ),
-                )
-                text = (getattr(response, "text", None) or "").strip()
+                if provider == "groq":
+                    text = self._groq_chat(model, prompt, temperature, max_output_tokens)
+                else:
+                    text = self._gemini_content(model, prompt, temperature, max_output_tokens)
                 if not text:
-                    raise ValueError("empty response")
+                    raise _EmptyResponse("empty response")
                 self.last_model_used = model
+                self.last_provider = provider
                 self.last_error = None
                 return text, model
-            except Exception as e:  # noqa: BLE001 — any failure → try next model
-                reason = self._handle_api_error(model, e) if not isinstance(e, ValueError) else str(e)
-                logger.warning("LLMEngine: %s failed (%s)", model, reason)
-                reasons.append(f"{model}: {reason}")
-                if self.key_invalid:
-                    break
+            except _EmptyResponse as e:
+                reason = str(e)
+            except Exception as e:  # noqa: BLE001 — any failure → try next route
+                reason = self._handle_api_error(provider, model, e)
+            logger.warning("LLMEngine: %s %s failed (%s)", PROVIDER_LABELS.get(provider, provider), model, reason)
+            reasons.append(f"{model}: {reason}")
 
         if not reasons:
-            reasons.append("daily AI quota reached")
+            reasons.append("no AI model available right now (daily quota or cooldown)")
         self.last_error = "; ".join(reasons)
         raise LLMUnavailableError(self.last_error)
 
-    def generate_text(self, prompt: Any, temperature: float = 0.3, max_output_tokens: int = 1024) -> Optional[str]:
-        """Free-form generation (insights, audio transcription). Returns None when unavailable."""
-        try:
-            text, _ = self._call_gemini(prompt, temperature, max_output_tokens)
+    def _provider_of(self, model: str) -> Optional[str]:
+        return next((p for p, m in self.routes if m == model), None)
+
+    def generate_text(self, prompt: Any, temperature: float = 0.3, max_output_tokens: int = 1024,
+                      light: bool = False) -> Optional[str]:
+        """
+        Free-form generation (insights, audio transcription). Returns None when unavailable.
+        light=True routes Groq requests to GROQ_INSIGHT_MODEL (see _routes_for).
+        """
+        key = self._cache_key("text", str(light), prompt) if isinstance(prompt, str) else None
+        if key and key in _TEXT_CACHE:
+            _TEXT_CACHE.move_to_end(key)
+            text, self.last_provider = _TEXT_CACHE[key]
             return text
+        try:
+            text, model = self._call_llm(prompt, temperature, max_output_tokens, light=light)
         except LLMUnavailableError:
+            return None
+        if key:
+            _TEXT_CACHE[key] = (text, self._provider_of(model) or self.last_provider)
+            while len(_TEXT_CACHE) > _TEXT_CACHE_MAX_SIZE:
+                _TEXT_CACHE.popitem(last=False)
+        return text
+
+    def transcribe_audio(self, audio_path: str) -> Optional[str]:
+        """Speech-to-text with Groq's hosted Whisper. Returns None when unavailable."""
+        if not self.has_provider("groq"):
+            return None
+        model = settings.GROQ_STT_MODEL
+        self._daily_limits.setdefault(model, settings.GROQ_DAILY_LIMIT)
+        if not self._model_available(model):
+            return None
+        try:
+            self._increment_quota(model)
+            with open(audio_path, "rb") as fh:
+                response = self.clients["groq"].post(
+                    "/audio/transcriptions",
+                    files={"file": (os.path.basename(audio_path), fh)},
+                    data={"model": model, "language": "en", "temperature": "0", "response_format": "json"},
+                )
+            if response.status_code >= 400:
+                raise _provider_error(response)
+            text = (response.json().get("text") or "").strip()
+            return text or None
+        except Exception as e:  # noqa: BLE001 — caller falls back to the next STT engine
+            reason = self._handle_api_error("groq", model, e)
+            logger.warning("LLMEngine: Groq transcription failed (%s)", reason)
+            self.last_error = f"{model}: {reason}"
             return None
 
     # ---------------------------------------------------------
@@ -391,7 +618,8 @@ class LLMEngine:
                 "code": str,         # Generated Pandas code
                 "confidence": float, # 0.0-1.0
                 "explanation": str,  # Human-readable explanation
-                "engine": str        # model name or "keyword-stub"
+                "engine": str,       # model name or "keyword-stub"
+                "provider": str|None # "groq", "gemini" or None (rule engine)
             }
         """
         # ── Semantic schema enrichment ────────────────────
@@ -404,13 +632,13 @@ class LLMEngine:
             except Exception as e:
                 logger.warning("LLMEngine: Semantic enrichment failed: %s", e)
 
-        if self.use_gemini and not self.key_invalid:
+        if self._ai_configured():
             history = self._history_context(session_id)
             ck = self._cache_key(natural_query.strip().lower(), enriched_schema, history)
             result = self._get_cached(ck)
             if result is None:
                 try:
-                    result = self._gemini_generate(natural_query, enriched_schema, history)
+                    result = self._ai_generate(natural_query, enriched_schema, history)
                     self._store_cache(ck, result)
                 except LLMUnavailableError as e:
                     # The cause (quota, bad key, outage) is for the operator, not
@@ -449,7 +677,7 @@ class LLMEngine:
         Self-Correction: ask the LLM to fix its previous failed code.
         ML Concept: Agentic LLM Loop — feed the error back as context.
         """
-        if self.use_gemini and not self.key_invalid:
+        if self._ai_configured():
             from llm.prompt_templates import build_correction_prompt
             correction_prompt = build_correction_prompt(
                 natural_query=natural_query,
@@ -458,7 +686,7 @@ class LLMEngine:
                 error_message=error_message,
             )
             try:
-                raw, model = self._call_gemini(correction_prompt, temperature=0.05, max_output_tokens=2048)
+                raw, model = self._call_llm(correction_prompt, temperature=0.05, max_output_tokens=2048)
                 code = _extract_code(raw)
                 if code and "df" in code:
                     return {
@@ -466,6 +694,7 @@ class LLMEngine:
                         "confidence": 0.90,
                         "explanation": f"Self-corrected after error: {error_message[:100]}",
                         "engine": f"{model} (self-corrected)",
+                        "provider": self._provider_of(model),
                     }
             except LLMUnavailableError as e:
                 logger.warning("LLMEngine: Correction unavailable: %s", e)
@@ -484,7 +713,7 @@ class LLMEngine:
             logger.info("LLMEngine: Memory cleared for session: %s", session_id)
 
     # ---------------------------------------------------------
-    # Gemini Path (Real AI)
+    # AI Path (Groq / Gemini)
     # ---------------------------------------------------------
 
     def _history_context(self, session_id: Optional[str]) -> str:
@@ -500,8 +729,8 @@ class LLMEngine:
             + "\n\n"
         )
 
-    def _gemini_generate(self, natural_query: str, schema_summary: str, history_context: str) -> Dict[str, Any]:
-        """Call Gemini to generate Pandas code. Raises LLMUnavailableError."""
+    def _ai_generate(self, natural_query: str, schema_summary: str, history_context: str) -> Dict[str, Any]:
+        """Ask the first healthy model for Pandas code. Raises LLMUnavailableError."""
         from llm.prompt_templates import build_analysis_prompt
 
         prompt = build_analysis_prompt(
@@ -509,15 +738,17 @@ class LLMEngine:
             schema_summary,
             conversation_history=history_context,
         )
-        raw, model = self._call_gemini(prompt, temperature=0.1, max_output_tokens=2048)
+        raw, model = self._call_llm(prompt, temperature=0.1, max_output_tokens=2048)
         code = _extract_code(raw)
         if not code or "df" not in code:
             raise LLMUnavailableError(f"{model} returned no usable code")
+        provider = self._provider_of(model)
         return {
             "code": code,
             "confidence": 0.92,
-            "explanation": f"Generated by {model} for: {natural_query!r}",
+            "explanation": f"Generated by {PROVIDER_LABELS.get(provider, 'AI')} {model} for: {natural_query!r}",
             "engine": model,
+            "provider": provider,
         }
 
     # ---------------------------------------------------------
@@ -528,29 +759,41 @@ class LLMEngine:
         """Return current engine status including quota and cache stats."""
         now = time.time()
         models = []
-        for m in self.models:
-            if m in self._retired_models:
+        for provider, m in self.routes:
+            if provider in self._invalid_keys:
+                state = "key rejected"
+            elif m in self._retired_models:
                 state = "unavailable"
             elif self._cooldown_until.get(m, 0) > now:
                 state = "cooling down"
-            elif self._quota_used(m) >= settings.GEMINI_DAILY_LIMIT:
+            elif self._quota_used(m) >= self._limit(m):
                 state = "daily budget used"
             else:
                 state = "ready"
-            models.append({"model": m, "status": state, "used_today": self._quota_used(m)})
+            models.append({"provider": provider, "model": m, "status": state,
+                           "used_today": self._quota_used(m), "daily_limit": self._limit(m)})
 
-        ready = self._gemini_ready()
-        active = next((m["model"] for m in models if m["status"] == "ready"), None)
-        limit_total = settings.GEMINI_DAILY_LIMIT * len(self.models)
+        ready = [x for x in models if x["status"] == "ready"]
+        current = next((x for x in ready if x["model"] == self.last_model_used), ready[0] if ready else None)
+        limit_total = sum(self._limit(m) for m in self.models)
+        used = self._quota_used_today()
         return {
-            "engine": "gemini" if ready else "keyword-stub",
-            "model": (self.last_model_used or active) if ready else "N/A",
-            "api_key_set": bool(self.api_key),
-            "api_key_valid": not self.key_invalid,
+            "engine": current["provider"] if current else "keyword-stub",
+            "model": current["model"] if current else "N/A",
+            "providers": {
+                p: {
+                    "api_key_set": bool(self.api_keys.get(p)),
+                    "in_use": p in self.clients,
+                    "api_key_valid": p not in self._invalid_keys,
+                }
+                for p in PROVIDER_LABELS
+            },
+            "api_key_set": any(self.api_keys.values()),
+            "api_key_valid": not any(p in self._invalid_keys for p in self.clients),
             "models": models,
-            "quota_used_today": self._quota_used_today(),
+            "quota_used_today": used,
             "quota_limit": limit_total,
-            "quota_remaining": max(0, limit_total - self._quota_used_today()),
+            "quota_remaining": max(0, limit_total - used),
             "cache_size": len(_RESPONSE_CACHE),
             "cache_max": _CACHE_MAX_SIZE,
             "last_error": self.last_error,
