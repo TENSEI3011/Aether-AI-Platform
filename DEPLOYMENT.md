@@ -59,7 +59,7 @@ The live demo runs as two Render services instead of the single Blueprint contai
 
 | Service | Render type | Settings |
 |---|---|---|
-| Backend | Web Service (Python) | Root directory `backend`. Build `pip install -r requirements.txt`. Start `uvicorn main:app --host 0.0.0.0 --port $PORT`. Health check path `/api/health` (`/health` also works). |
+| Backend | Web Service (Docker) | Root directory empty (the repository root). Dockerfile path `./Dockerfile`, Docker build context `.`. Health check path `/api/health` (`/health` also works). The image also contains the built frontend, so this service on its own is a complete app. |
 | Frontend | Static Site | Root directory `frontend`. Build `npm ci && npm run build`. Publish directory `dist`. Add a rewrite rule from `/*` to `/index.html`. |
 
 Environment variables:
