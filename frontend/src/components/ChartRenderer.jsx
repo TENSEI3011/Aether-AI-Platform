@@ -10,7 +10,7 @@
  * ============================================================
  */
 
-import React, { useMemo } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
     BarChart, Bar, LineChart, Line, PieChart, Pie, Cell,
     XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
@@ -38,9 +38,40 @@ function fmtCell(v) {
     return String(v)
 }
 
+// On phone-width screens a pie has no room for value labels outside the
+// slices (they get clipped), so it fills the box and labels go inside.
+const NARROW_SCREEN = '(max-width: 640px)'
+
+function useNarrowScreen() {
+    const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_SCREEN).matches)
+    useEffect(() => {
+        const query = window.matchMedia(NARROW_SCREEN)
+        const update = () => setNarrow(query.matches)
+        query.addEventListener('change', update)
+        return () => query.removeEventListener('change', update)
+    }, [])
+    return narrow
+}
+
+const RADIAN = Math.PI / 180
+
+// Value label drawn inside its slice; slices under 6% stay unlabelled (the tooltip has them)
+function insidePieLabel({ cx, cy, midAngle, outerRadius, percent, value }) {
+    if (percent < 0.06) return null
+    const radius = outerRadius * 0.62
+    return (
+        <text x={cx + radius * Math.cos(-midAngle * RADIAN)} y={cy + radius * Math.sin(-midAngle * RADIAN)}
+            fill="#fff" stroke="rgba(0, 0, 0, 0.55)" strokeWidth={3} paintOrder="stroke"
+            fontSize={12} fontWeight={600} textAnchor="middle" dominantBaseline="central">
+            {compactNumber.format(value)}
+        </text>
+    )
+}
+
 function ChartRenderer({ data, visualization }) {
     // Memoize data to avoid unnecessary re-renders from parent
     const chartData = useMemo(() => data, [data])
+    const narrow = useNarrowScreen()
 
     if (!chartData || chartData.length === 0) {
         return <p style={{ color: 'var(--color-text-muted)' }}>No data to visualize.</p>
@@ -125,8 +156,9 @@ function ChartRenderer({ data, visualization }) {
                 <p style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', marginBottom: '0.5rem' }}>{reason}</p>
                 <ResponsiveContainer width="100%" height={400}>
                     <PieChart>
-                        <Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={150}
-                            label={({ value }) => compactNumber.format(value)}>
+                        <Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%"
+                            outerRadius={narrow ? '90%' : 150} labelLine={!narrow}
+                            label={narrow ? insidePieLabel : ({ value }) => compactNumber.format(value)}>
                             {pieData.map((_, i) => (
                                 <Cell key={i} fill={COLORS[i % COLORS.length]} />
                             ))}
