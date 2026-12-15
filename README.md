@@ -5,7 +5,7 @@ Upload a CSV or Excel file and ask questions by typing or speaking, for example 
 **Live demo:** <https://aether-frontend-f0tf.onrender.com>. Click **"Try the live demo"**. No sign-up is needed: it opens a guest account with a sample retail dataset already loaded. The app runs on Render's free tier, so the first request after a quiet spell can take up to a minute while the server wakes up.
 
 [![CI](https://github.com/TENSEI3011/Aether-AI-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/TENSEI3011/Aether-AI-Platform/actions/workflows/ci.yml)
-![Tests](https://img.shields.io/badge/tests-491%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-492%20passing-brightgreen)
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![React](https://img.shields.io/badge/react-19-61dafb)
 

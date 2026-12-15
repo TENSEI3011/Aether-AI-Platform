@@ -139,6 +139,16 @@ def health():
 app.add_api_route("/health", health, methods=["GET"], include_in_schema=False)
 
 
+@app.get("/api/ping", tags=["Root"])
+def ping():
+    """Cheap liveness check: never touches the database or the AI providers.
+
+    The host's health check and the keep-awake schedule call this, so frequent
+    checks don't keep the (auto-suspending) database awake.
+    """
+    return {"status": "ok"}
+
+
 @app.get("/api/llm-status", tags=["Root"])
 def llm_status():
     """

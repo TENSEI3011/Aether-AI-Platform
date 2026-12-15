@@ -242,6 +242,18 @@ def test_health_endpoint(client):
     assert r.json()["database"] == "ok"
 
 
+def test_ping_endpoint_skips_the_database(client, monkeypatch):
+    import main
+
+    def fail_connect(*args, **kwargs):
+        raise AssertionError("ping must not touch the database")
+
+    monkeypatch.setattr(main.engine, "connect", fail_connect)
+    r = client.get("/api/ping")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok"}
+
+
 def test_rate_limiter_blocks_after_limit():
     limiter = RateLimiter("unit", limit=2, window_seconds=60)
     assert limiter.hit("k") == 0

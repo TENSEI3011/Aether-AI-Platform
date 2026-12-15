@@ -1,9 +1,11 @@
 # Render's free tier sleeps after 15 minutes without traffic, and the
-# first visit after that takes ~30-60 s. This pings the health endpoint
-# during daytime hours (IST) so recruiters opening the link get a fast
-# response. Set the repository variable APP_URL (Settings → Secrets and
-# variables → Actions → Variables), e.g. https://aether-ai.onrender.com
-# Without APP_URL the job does nothing.
+# first visit after that takes ~30-60 s. This pings the backend during
+# daytime hours (IST) so recruiters opening the link get a fast response.
+# It calls /api/ping, which never touches the database, so the Neon
+# database can still suspend when nobody is using the app.
+# Set the repository variable APP_URL (Settings → Secrets and variables →
+# Actions → Variables) to the backend address, e.g.
+# https://aether-backend-xxxx.onrender.com. Without APP_URL the job does nothing.
 
 name: Keep warm
 
@@ -20,5 +22,5 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Ping health endpoint
-        run: curl -fsS --max-time 90 --retry 2 "${{ vars.APP_URL }}/api/health"
+      - name: Ping the backend
+        run: curl -fsS --max-time 90 --retry 2 "${{ vars.APP_URL }}/api/ping"

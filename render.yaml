@@ -17,7 +17,7 @@ services:
     plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    healthCheckPath: /api/health
+    healthCheckPath: /api/ping
     autoDeploy: true
     envVars:
       - key: ENVIRONMENT
